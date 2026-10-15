@@ -85,13 +85,13 @@ object AppUpdateChecker {
      * transferred repo's old address on to its new one, so after the move both
      * may answer with the same releases. Either way the newest version wins.
      */
-    private val RELEASE_REPOS = listOf("TeamBitChord/BitChord", "kushagrasinghx/BitChord")
+    private val RELEASE_REPOS = listOf("4shil/YZ-Music")
 
     private fun releasesUrl(repo: String) = "https://api.github.com/repos/$repo/releases"
     private fun latestReleaseUrl(repo: String) = "${releasesUrl(repo)}/latest"
     /** Newest first; how far back the TV app looks for the last release that shipped it. */
     private fun recentReleasesUrl(repo: String) = "${releasesUrl(repo)}?per_page=30"
-    private const val TV_APK_PREFIX = "BitChordTV-"
+    private const val TV_APK_PREFIX = "YZMusicTV-"
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -273,11 +273,17 @@ object AppUpdateChecker {
             .orEmpty()
 
         supportedAbis.forEach { abi ->
-            apks.firstOrNull { it.name.substringBeforeLast('.').endsWith("_$abi", ignoreCase = true) }
-                ?.let { return it }
+            apks.firstOrNull {
+                val base = it.name.substringBeforeLast('.')
+                base.endsWith("_$abi", ignoreCase = true) ||
+                    base.contains("-$abi", ignoreCase = true)
+            }?.let { return it }
         }
         return apks.firstOrNull { asset ->
-            asset.name.substringBeforeLast('.').substringAfter(prefix).none { it == '_' }
+            asset.name.contains("universal", ignoreCase = true)
+        } ?: apks.firstOrNull { asset ->
+            val tail = asset.name.substringBeforeLast('.').substringAfter(prefix)
+            '_' !in tail && !tail.contains("-arm", ignoreCase = true) && !tail.contains("-x86", ignoreCase = true)
         }
     }
 
@@ -315,7 +321,7 @@ object AppUpdateChecker {
         _download.value = DownloadState.Downloading(0f)
 
         val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
-        val target = File(dir, "bitchord-${info.version}.apk")
+        val target = File(dir, "yzmusic-${info.version}.apk")
         val partial = File(dir, target.name + PARTIAL_SUFFIX)
         // Drop anything that isn't this version's partial download.
         dir.listFiles()?.forEach { if (it != partial) it.delete() }
@@ -523,16 +529,26 @@ object AppUpdateChecker {
             return
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        context.startActivity(
-            Intent(Intent.ACTION_INSTALL_PACKAGE)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                .putExtra(Intent.EXTRA_RETURN_RESULT, true)
-                .addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_ACTIVITY_NEW_TASK,
-                ),
-        )
+        val viewIntent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            .addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_ACTIVITY_NEW_TASK,
+            )
+        val launched = runCatching { context.startActivity(viewIntent) }.isSuccess
+        if (!launched) {
+            context.startActivity(
+                Intent(Intent.ACTION_INSTALL_PACKAGE)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                    .putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                    .addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_ACTIVITY_NEW_TASK,
+                    ),
+            )
+        }
     }
 
     /** Whether a downloaded APK's package is the one installed; an unreadable archive is not. */
