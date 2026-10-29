@@ -162,6 +162,15 @@ val FLOATING_BAR_MAX_WIDTH = 440.dp
  */
 val SHELF_CARD_WIDTH = 150.dp
 
+private const val HERO_CARD_FRACTION = 0.72f
+private val HERO_CARD_MAX_WIDTH = 320.dp
+
+/** A lead-shelf card's proportions: a touch taller than it is wide. */
+const val HERO_CARD_RATIO = 0.92f
+
+/** How wide a lead-shelf card should be in a row [available] wide. */
+fun heroCardWidth(available: Dp): Dp = minOf(available * HERO_CARD_FRACTION, HERO_CARD_MAX_WIDTH)
+
 /**
  * A track's thumbnail box at [height]: square for a song, 16:9 at the same
  * height for a music video — its picture's own shape, as YouTube Music lists
