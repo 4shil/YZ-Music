@@ -198,8 +198,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val topPicksLoading: StateFlow<Boolean> = _topPicksLoading.asStateFlow()
     private var topPicksJob: Job? = null
 
-    private val _explore = MutableStateFlow<UiState<List<MoodGenreSection>>>(UiState.Loading)
-    val explore: StateFlow<UiState<List<MoodGenreSection>>> = _explore.asStateFlow()
+    private val _explore = MutableStateFlow<UiState<List<HomeShelf>>>(UiState.Loading)
+    val explore: StateFlow<UiState<List<HomeShelf>>> = _explore.asStateFlow()
+
+    /** Upstream BitChord v1.11.1 mood & genre category sections, preserved alongside YZ Explore. */
+    private val _moodGenreSections = MutableStateFlow<UiState<List<MoodGenreSection>>>(UiState.Loading)
+    val moodGenreSections: StateFlow<UiState<List<MoodGenreSection>>> = _moodGenreSections.asStateFlow()
 
     /** The signed-in "Mixed for you" cards: My Mixes, Supermix, the mood mixes. */
     private val _mixes = MutableStateFlow<UiState<List<KeyedMix>>>(UiState.Loading)
@@ -1829,18 +1833,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun fetchExplore() {
-        val state = YtMusicRepository.moodAndGenres().fold(
-            onSuccess = { sections ->
-                if (sections.isEmpty()) {
-                    UiState.Error(text(R.string.nothing_to_explore))
-                } else {
-                    UiState.Success(sections)
-                }
+        _explore.value = YtMusicRepository.explore().fold(
+            onSuccess = { shelves ->
+                if (shelves.isEmpty()) UiState.Error(text(R.string.nothing_to_explore))
+                else UiState.Success(shelves)
             },
             onFailure = { UiState.Error(it.friendly()) },
         )
-        _explore.value = state
-        (state as? UiState.Success)?.data?.let(::loadMoodGenreArtwork)
+        // Also populate upstream mood & genre sections in the background so nothing is lost.
+        viewModelScope.launch {
+            val state = YtMusicRepository.moodAndGenres().fold(
+                onSuccess = { sections ->
+                    if (sections.isEmpty()) UiState.Error(text(R.string.nothing_to_explore))
+                    else UiState.Success(sections)
+                },
+                onFailure = { UiState.Error(it.friendly()) },
+            )
+            _moodGenreSections.value = state
+            (state as? UiState.Success)?.data?.let(::loadMoodGenreArtwork)
+        }
     }
 
     /**
@@ -1857,8 +1868,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         val artwork = limiter.withPermit {
                             YtMusicRepository.moodGenreArtwork(item.browseId, item.params).getOrNull()
                         } ?: return@launch
-                        val current = (_explore.value as? UiState.Success)?.data ?: return@launch
-                        _explore.value = UiState.Success(current.map { section ->
+                        val current = (_moodGenreSections.value as? UiState.Success)?.data ?: return@launch
+                        _moodGenreSections.value = UiState.Success(current.map { section ->
                             section.copy(items = section.items.map { currentItem ->
                                 if (currentItem.browseId == item.browseId && currentItem.params == item.params) {
                                     currentItem.copy(thumbnailUrl = artwork)
@@ -1873,23 +1884,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val moodGenreStack = mutableListOf<MoodGenre>()
+
     fun openMoodGenre(item: MoodGenre) {
+        if (moodGenreStack.lastOrNull() != item) {
+            moodGenreStack.add(item)
+        }
         _selectedMoodGenre.value = item
         _moodGenreShelves.value = UiState.Loading
         viewModelScope.launch {
-            _moodGenreShelves.value = YtMusicRepository.moodGenreShelves(item.browseId, item.params).fold(
-                onSuccess = { shelves ->
-                    if (shelves.isEmpty()) UiState.Error(text(R.string.nothing_to_explore))
-                    else UiState.Success(shelves)
-                },
-                onFailure = { UiState.Error(it.friendly()) },
-            )
+            loadMoodGenreShelves(item)
         }
     }
 
+    private suspend fun loadMoodGenreShelves(item: MoodGenre) {
+        _moodGenreShelves.value = YtMusicRepository.moodGenreShelves(item.browseId, item.params).fold(
+            onSuccess = { shelves ->
+                if (shelves.isEmpty()) UiState.Error(text(R.string.nothing_to_explore))
+                else UiState.Success(shelves)
+            },
+            onFailure = { UiState.Error(it.friendly()) },
+        )
+    }
+
     fun closeMoodGenre(): Boolean {
-        if (_selectedMoodGenre.value == null) return false
-        _selectedMoodGenre.value = null
+        if (moodGenreStack.isEmpty() && _selectedMoodGenre.value == null) return false
+        if (moodGenreStack.isNotEmpty()) {
+            moodGenreStack.removeAt(moodGenreStack.lastIndex)
+        }
+        val prev = moodGenreStack.lastOrNull()
+        _selectedMoodGenre.value = prev
+        if (prev != null) {
+            _moodGenreShelves.value = UiState.Loading
+            viewModelScope.launch { loadMoodGenreShelves(prev) }
+        }
         return true
     }
 
