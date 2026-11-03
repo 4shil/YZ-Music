@@ -148,6 +148,7 @@ import com.music.bitchord.data.model.HomeLayout
 import com.music.bitchord.data.model.HomeSectionPref
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.LikeStatus
+import com.music.bitchord.data.model.MoodGenre
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.SearchFilter
 import com.music.bitchord.data.model.SearchResult
@@ -3746,7 +3747,71 @@ private fun BitChordApp(
                                 } ?: ExploreScreen(
                                     state = exploreState,
                                     listState = exploreListState,
-                                    onCategoryClick = viewModel::openMoodGenre,
+                                    onItemClick = { item ->
+                                        val song = item.videoId?.let { videoId ->
+                                            Song(
+                                                videoId = videoId,
+                                                title = item.title,
+                                                artist = InnertubeParser.artistFromSubtitle(item.subtitle),
+                                                thumbnailUrl = item.thumbnailUrl,
+                                                isVideo = item.isVideo,
+                                            )
+                                        }
+                                        val browseId = item.browseId
+                                        when {
+                                            song != null -> playRadio(
+                                                song,
+                                                QueueSource("Explore", PlaybackSourceType.EXPLORE),
+                                            )
+                                            browseId != null -> {
+                                                if (browseId.startsWith("FEmusic_") || item.stripeColor != null) {
+                                                    viewModel.openMoodGenre(
+                                                        MoodGenre(
+                                                            title = item.title,
+                                                            browseId = browseId,
+                                                            params = item.params,
+                                                            stripeColor = item.stripeColor,
+                                                        ),
+                                                    )
+                                                } else {
+                                                    viewModel.openDetail(
+                                                        browseId = browseId,
+                                                        title = item.title,
+                                                        subtitle = item.subtitle,
+                                                        thumbnailUrl = item.thumbnailUrl,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onSongClick = { songs, index ->
+                                        songs.getOrNull(index)?.let { song ->
+                                            playRadio(
+                                                song,
+                                                QueueSource("Explore", PlaybackSourceType.EXPLORE),
+                                            )
+                                        }
+                                    },
+                                    onItemLongPress = onShelfLongPress,
+                                    onShowAll = { shelf ->
+                                        shelf.moreBrowseId?.let { browseId ->
+                                            if (browseId.startsWith("FEmusic_")) {
+                                                viewModel.openMoodGenre(
+                                                    MoodGenre(
+                                                        title = shelf.title,
+                                                        browseId = browseId,
+                                                        params = shelf.moreParams,
+                                                    ),
+                                                )
+                                            } else {
+                                                viewModel.openDetail(
+                                                    browseId = browseId,
+                                                    title = shelf.title,
+                                                    subtitle = shelf.subtitle,
+                                                )
+                                            }
+                                        }
+                                    },
                                     onRetry = viewModel::loadExplore,
                                     refreshing = MainViewModel.Feed.EXPLORE in refreshing,
                                     onRefresh = { viewModel.refresh(MainViewModel.Feed.EXPLORE) },
