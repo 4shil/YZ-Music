@@ -974,6 +974,7 @@ private fun BitChordApp(
     val query by viewModel.query.collectAsStateWithLifecycle()
     val results by viewModel.results.collectAsStateWithLifecycle()
     val exploreState by viewModel.explore.collectAsStateWithLifecycle()
+    val moodGenreSectionsState by viewModel.moodGenreSections.collectAsStateWithLifecycle()
     val mixesState by viewModel.mixes.collectAsStateWithLifecycle()
     val selectedMoodGenre by viewModel.selectedMoodGenre.collectAsStateWithLifecycle()
     val moodGenreShelves by viewModel.moodGenreShelves.collectAsStateWithLifecycle()
@@ -3817,6 +3818,8 @@ private fun BitChordApp(
                                     onRefresh = { viewModel.refresh(MainViewModel.Feed.EXPLORE) },
                                     pullState = explorePull,
                                     contentPadding = listPadding,
+                                    moodGenreSections = (moodGenreSectionsState as? UiState.Success)?.data.orEmpty(),
+                                    onMoodGenreClick = viewModel::openMoodGenre,
                                 )
                                 TAB_SEARCH -> SearchScreen(
                                     query = query,
