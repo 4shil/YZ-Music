@@ -1,0 +1,199 @@
+name: Release Signed Android APKs
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0-rc.1 or v2.0.0)"
+        required: true
+      prerelease:
+        description: "Mark GitHub release as prerelease"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Stage A · Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Unit Tests
+        run: ./gradlew :shared:jvmTest :sharedUi:jvmTest :app:testProdDebugUnitTest -Pbitchord.bundleWear=false
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-test-reports
+          path: |
+            shared/build/reports/tests/jvmTest/
+            sharedUi/build/reports/tests/jvmTest/
+            app/build/reports/tests/testProdDebugUnitTest/
+          if-no-files-found: ignore
+
+  build-sign-verify:
+    name: Stage B-D · Build, Sign & Verify APKs
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Determine Release Metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            IS_PRE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then IS_PRE="true"; else IS_PRE="false"; fi
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Preparing release tag=$TAG version=$VERSION prerelease=$IS_PRE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Configure Signing & Optional Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
+          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Missing required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > yzmusic-release.jks
+          KEY_PASS="$KEY_PASSWORD"
+          if [ -z "$KEY_PASS" ]; then KEY_PASS="$KEYSTORE_PASSWORD"; fi
+          {
+            echo "storeFile=yzmusic-release.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASS"
+          } > keystore.properties
+          {
+            if [ -n "$LASTFM_API_KEY" ]; then echo "LASTFM_API_KEY=$LASTFM_API_KEY"; fi
+            if [ -n "$LASTFM_SECRET" ]; then echo "LASTFM_SECRET=$LASTFM_SECRET"; fi
+            if [ -n "$ADDON_AUTH_SERVER" ]; then echo "ADDON_AUTH_SERVER=$ADDON_AUTH_SERVER"; fi
+            if [ -n "$LISTEN_TOGETHER_SERVER" ]; then echo "LISTEN_TOGETHER_SERVER=$LISTEN_TOGETHER_SERVER"; fi
+          } > local.properties
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Signed Prod Release APKs (with Wear OS bundled)
+        run: ./gradlew :app:assembleProdRelease
+
+      - name: Collect, Rename, Verify Signatures & Generate SHA256SUMS
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          OUT="dist"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          echo "Using apksigner: $APKSIGNER"
+          echo "Using aapt2: $AAPT2"
+
+          cp "app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release.apk" "$OUT/YZMusic-${VERSION}-arm64-v8a.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-armeabi-v7a-release.apk" "$OUT/YZMusic-${VERSION}-armeabi-v7a.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-x86_64-release.apk" "$OUT/YZMusic-${VERSION}-x86_64.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-universal-release.apk" "$OUT/YZMusic-${VERSION}-universal.apk"
+
+          if [ -f "wearos/build/outputs/apk/prod/release/BitChordWear-prod-release.apk" ]; then
+            cp "wearos/build/outputs/apk/prod/release/BitChordWear-prod-release.apk" "$OUT/YZMusicWear-${VERSION}.apk"
+          fi
+
+          for apk in "$OUT"/YZMusic-*.apk; do
+            echo "=== Verifying $apk ==="
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+            BADGING=$("$AAPT2" dump badging "$apk" | head -n 1)
+            echo "$BADGING"
+            echo "$BADGING" | grep -q "name='com.music.yzmusic'" || {
+              echo "::error::Unexpected package ID in $apk: $BADGING"
+              exit 1
+            }
+          done
+
+          (cd "$OUT" && sha256sum *.apk > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Clean Up Signing Material
+        if: always()
+        run: rm -f yzmusic-release.jks keystore.properties local.properties
+
+      - name: Upload Signed Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yzmusic-signed-release-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Stage E · Publish GitHub Release
+    needs: build-sign-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Verified Signed Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: yzmusic-signed-release-${{ needs.build-sign-verify.outputs.version }}
+          path: dist
+
+      - name: Verify Checksums Before Publishing
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-sign-verify.outputs.tag }}
+          name: YZ Music ${{ needs.build-sign-verify.outputs.tag }}
+          prerelease: ${{ needs.build-sign-verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist/*
