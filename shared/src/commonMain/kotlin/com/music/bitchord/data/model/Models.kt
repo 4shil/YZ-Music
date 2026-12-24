@@ -474,6 +474,18 @@ enum class SearchFilter(
     LIBRARY("Library", "agIYBA==", requiresAuth = true);
 }
 
+enum class ShelfType {
+    DEFAULT,
+    HERO,
+    MOOD_GENRE,
+    RANKED,
+    VIDEO,
+    CHART_SONGS,
+    CHART_ARTISTS,
+    CHART_VIDEOS,
+    NAV_CHIPS,
+}
+
 /** A card in a home-feed carousel: either a track (videoId) or an album/playlist (browseId). */
 data class ShelfItem(
     val title: String,
@@ -481,11 +493,15 @@ data class ShelfItem(
     val thumbnailUrl: String?,
     val videoId: String?,
     val browseId: String?,
+    val params: String? = null,
+    val stripeColor: Long? = null,
+    val customIndex: String? = null,
     /**
      * A music-video upload rather than a catalogue track: widescreen art, and a
      * picture the player can show. Drawn as a 16:9 card, as the web player does.
      */
     val isVideo: Boolean = false,
+    val badge: String? = null,
 )
 
 /**
@@ -549,8 +565,10 @@ data class HomeShelf(
     val items: List<ShelfItem>,
     /** YouTube's "strapline" — the grey line Apple Music runs under a heading. */
     val subtitle: String = "",
+    val type: ShelfType = ShelfType.DEFAULT,
     val moreBrowseId: String? = null,
     val moreParams: String? = null,
+    val strapline: String? = null,
     val layout: ShelfLayout = ShelfLayout.CARDS,
 )
 
