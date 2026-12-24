@@ -112,10 +112,10 @@ jobs:
             echo "keyPassword=$KEY_PASS"
           } > keystore.properties
           {
-            [ -n "$LASTFM_API_KEY" ] && echo "LASTFM_API_KEY=$LASTFM_API_KEY"
-            [ -n "$LASTFM_SECRET" ] && echo "LASTFM_SECRET=$LASTFM_SECRET"
-            [ -n "$ADDON_AUTH_SERVER" ] && echo "ADDON_AUTH_SERVER=$ADDON_AUTH_SERVER"
-            [ -n "$LISTEN_TOGETHER_SERVER" ] && echo "LISTEN_TOGETHER_SERVER=$LISTEN_TOGETHER_SERVER"
+            if [ -n "$LASTFM_API_KEY" ]; then echo "LASTFM_API_KEY=$LASTFM_API_KEY"; fi
+            if [ -n "$LASTFM_SECRET" ]; then echo "LASTFM_SECRET=$LASTFM_SECRET"; fi
+            if [ -n "$ADDON_AUTH_SERVER" ]; then echo "ADDON_AUTH_SERVER=$ADDON_AUTH_SERVER"; fi
+            if [ -n "$LISTEN_TOGETHER_SERVER" ]; then echo "LISTEN_TOGETHER_SERVER=$LISTEN_TOGETHER_SERVER"; fi
           } > local.properties
 
       - name: Grant execute permission for gradlew
