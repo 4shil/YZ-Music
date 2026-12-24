@@ -2,6 +2,7 @@ package com.music.bitchord.data.innertube
 
 import com.music.bitchord.data.MonotonicClock
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.YouTubeAddressFamily
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.NerdStats
 import kotlinx.coroutines.CancellationException
@@ -15,6 +16,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.runInterruptible
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -36,6 +40,8 @@ import org.schabi.newpipe.extractor.exceptions.YoutubeMusicPremiumContentExcepti
 import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamType
+import org.schabi.newpipe.extractor.stream.VideoStream as NewPipeVideoStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -61,6 +67,20 @@ object StreamResolver {
     @Volatile
     var maxKbps: () -> Int = { Int.MAX_VALUE }
 
+    /**
+     * Whether the listener says their account has YouTube Premium and wants
+     * its higher Opus rung — see [InnerTubeXResolver.extract]'s `premium`.
+     */
+    @Volatile
+    var premiumAudio: () -> Boolean = { false }
+
+    /**
+     * Drops the remembered stream URLs, so the next play of a track resolves
+     * afresh — for a setting that changes which stream a resolve picks.
+     */
+    fun forgetResolved() {
+        recent.clear()
+    }
 
     private const val TAG = "BitChord"
 
@@ -360,6 +380,7 @@ object StreamResolver {
     fun onSessionChanged() {
         InnerTubeXResolver.onSessionChanged()
         unplayable.clear()
+        UploadedTracks.clear()
     }
 
     private const val UNPLAYABLE_TTL_MS = 10 * 60 * 1000L
@@ -425,7 +446,14 @@ object StreamResolver {
     private suspend fun resolveUncached(videoId: String): Stream {
         val resolveStart = MonotonicClock.nowMs()
         val stream = try {
-            timed("$videoId InnerTubeX") { innerTubeXStream(videoId) }
+            timed("$videoId InnerTubeX") { innerTubeXStreamAllowingUploads(videoId) }
+                ?.let { found ->
+                    // A live broadcast's adaptive URL is one window of a stream
+                    // that keeps growing: it plays the few seconds that exist
+                    // and then ends. Live is played from its HLS playlist.
+                    if (!isLiveUrl(found.url)) found
+                    else timed("$videoId live HLS") { liveHlsStream(videoId) } ?: found
+                }
                 ?: run {
                     TrackLog.w(TAG, "InnerTubeX found no usable stream for $videoId; falling back to extraction")
                     timed("$videoId newPipeStream") { newPipeStream(videoId, ::pickForQuality) }
@@ -489,26 +517,254 @@ object StreamResolver {
         videoId: String,
         maxKbps: Int = maxKbps(),
         requireM4a: Boolean = false,
+        uploaded: Boolean = false,
+        escalateToUpload: Boolean = true,
+        playRefusedUpload: Boolean = false,
     ): Stream? {
         val skip = mutableSetOf<String>()
-        repeat(INNERTUBEX_ATTEMPTS) {
-            val found = try {
-                InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
-                return null
-            } ?: return null
-            val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") { probe(found.url) }
-            if (verdict == Probe.OK) {
-                TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
-                return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+        // Clients asked by name in this resolve: visionOS, once it has been.
+        val named = mutableSetOf<String>()
+        // visionOS is anonymous, so a user's own uploads are no use asking it for.
+        fun visionOsDue() = !uploaded && VISIONOS !in named && skip.none(::isVisionOs)
+        // The network a trial of IPv4 is running on, while the link it asked for is out.
+        var ipv4Trial: String? = null
+        // The client the trial asks again: visionOS by name, as InnerTubeX's
+        // own order may not come back to it; otherwise InnerTubeX's choice.
+        var trialClient: String? = null
+        try {
+            var attempt = 0
+            while (attempt < INNERTUBEX_ATTEMPTS) {
+                // The first ask races a second one if it is slow. visionOS is
+                // asked by name no later than the second ask, so a fallback that
+                // played in 1.9 isn't left until every other client has failed.
+                // The retry an IPv4 trial makes asks the same way again.
+                val probed = when {
+                    attempt == 0 && ipv4Trial == null && !uploaded ->
+                        hedgedAsk(videoId, maxKbps, skip, requireM4a, named)
+                    attempt >= 1 && ipv4Trial == null && visionOsDue() -> {
+                        named += VISIONOS
+                        TrackLog.d(TAG, "$videoId: asking visionOS by name")
+                        askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded = false, client = VISIONOS)
+                    }
+                    else -> askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded, client = trialClient)
+                } ?: break
+                val found = probed.found
+                val verdict = probed.verdict
+                // The hedge's other ask failed too: its client is skipped as well.
+                skip += probed.alsoFailed
+                val trialEnded = ipv4Trial != null
+                ipv4Trial?.let { YouTubeAddressFamily.endTrial(it, played = verdict == Probe.OK) }
+                ipv4Trial = null
+                trialClient = null
+                if (verdict == Probe.OK) {
+                    TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
+                    return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+                }
+                TrackLog.w(TAG, "InnerTubeX ${found.profileId} minted an unusable URL for $videoId: $verdict")
+
+                // The player request and the probe may have left by different
+                // address families, which googlevideo refuses whatever the
+                // client. One more ask of the same client with YouTube on IPv4
+                // tells the two apart, and costs none of the clients' attempts.
+                if (verdict == Probe.REFUSED && !trialEnded) {
+                    ipv4Trial = YouTubeAddressFamily.beginTrial()
+                    trialClient = VISIONOS.takeIf { isVisionOs(found.profileId) }
+                    if (ipv4Trial != null) continue
+                }
+
+                if (playRefusedUpload && uploaded && verdict == Probe.REFUSED) {
+                    TrackLog.w(TAG, "playing $videoId's upload stream despite the probe: it is the only copy")
+                    return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+                }
+                skip += found.profileId
+
+                if (escalateToUpload && attempt == 0 && !uploaded &&
+                    verdict == Probe.REFUSED && !Innertube.cookie.isNullOrBlank()
+                ) {
+                    askAsUpload(videoId, maxKbps, requireM4a)?.let { return it }
+                }
+                attempt++
             }
-            TrackLog.w(TAG, "InnerTubeX ${found.profileId} minted an unusable URL for $videoId: $verdict")
-            skip += found.profileId
+        } finally {
+            // A trial whose link never got as far as the probe proved nothing.
+            ipv4Trial?.let { YouTubeAddressFamily.endTrial(it, played = false) }
+        }
+        // InnerTubeX found nothing at all, before visionOS had its turn.
+        if (visionOsDue()) {
+            TrackLog.d(TAG, "$videoId: nothing from InnerTubeX's own order; asking visionOS by name")
+            val last = askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded = false, client = VISIONOS)
+            if (last?.verdict == Probe.OK) {
+                TrackLog.d(TAG, "resolved $videoId via InnerTubeX ${last.found.profileId} @ ${last.found.kbps}kbps")
+                return Stream(last.found.url, last.found.kbps, last.found.mimeType, last.found.loudnessDb)
+            }
+            last?.let { TrackLog.w(TAG, "InnerTubeX ${it.found.profileId} minted an unusable URL for $videoId: ${it.verdict}") }
         }
         return null
+    }
+
+    private const val VISIONOS = InnerTubeXResolver.VISIONOS_CLIENT
+
+    private fun isVisionOs(profileId: String) = profileId.startsWith(VISIONOS)
+
+    /** A link InnerTubeX minted, and what its probe said. */
+    private class Probed(
+        val found: InnerTubeXResolver.Extracted,
+        val verdict: Probe,
+        /** Clients a hedged ask beside this one also got unusable links from. */
+        val alsoFailed: Set<String> = emptySet(),
+    )
+
+    /**
+     * One ask of InnerTubeX, and the probe of the link it minted.
+     *
+     * @return null when InnerTubeX found nothing, or failed: either way no
+     *   further ask of it will do better, and extraction takes over.
+     */
+    private suspend fun askAndProbe(
+        videoId: String,
+        maxKbps: Int,
+        skip: Set<String>,
+        requireM4a: Boolean,
+        uploaded: Boolean,
+        anonymousOnly: Boolean = false,
+        client: String? = null,
+    ): Probed? {
+        val found = try {
+            InnerTubeXResolver.extract(videoId, maxKbps, skip, requireM4a, uploaded, premiumAudio(), anonymousOnly, client)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "InnerTubeX failed for $videoId: ${e.javaClass.simpleName}: ${e.message}")
+            return null
+        } ?: return null
+        // Interruptible, so a hedged ask that lost the race stops reading.
+        val verdict = timed("$videoId InnerTubeX ${found.profileId} probe") {
+            runInterruptible(Dispatchers.IO) { probe(found.url) }
+        }
+        InnerTubeXResolver.onProbed(found.profileId, playable = verdict == Probe.OK)
+        return Probed(found, verdict)
+    }
+
+    /**
+     * The first ask for [videoId], hedged: when it has no playable link after
+     * [HEDGE_DELAY_MS], a second ask starts beside it, and whichever link
+     * passes its probe first is the one played.
+     *
+     * Not a race of every client from the start. That would ask YouTube for
+     * each track as five devices at once, which looks like what it is, and the
+     * fastest answer is usually the anonymous one at lower quality. Hedging
+     * costs a second ask only when the first is slow, which is when it helps.
+     *
+     * The second ask is visionOS by name, or InnerTubeX's anonymous clients
+     * once visionOS has been refused, so the account is never seen asking for
+     * the same track twice at once. The first ask may be on the account:
+     * signed in, it starts with WEB_REMIX.
+     *
+     * @return the playable link if either ask found one; otherwise the first
+     *   ask's failure (or the second's, if the first found nothing), with the
+     *   other's client in [Probed.alsoFailed]; null when neither found anything.
+     */
+    private suspend fun hedgedAsk(
+        videoId: String,
+        maxKbps: Int,
+        skip: Set<String>,
+        requireM4a: Boolean,
+        named: MutableSet<String>,
+    ): Probed? {
+        val primary = resolverScope.async(TrackLog.about(videoId)) {
+            askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded = false)
+        }
+        var hedge: Deferred<Probed?>? = null
+        try {
+            if (withTimeoutOrNull(HEDGE_DELAY_MS) { primary.join() } != null) return primary.await()
+            // visionOS by name: anonymous, past InnerTubeX's rules for which
+            // tracks it may serve. Once its link has been refused for this
+            // track, InnerTubeX's anonymous clients instead.
+            val visionOs = skip.none(::isVisionOs)
+            if (visionOs) named += VISIONOS
+            TrackLog.d(
+                TAG,
+                "$videoId: nothing playable after ${HEDGE_DELAY_MS}ms; asking " +
+                    (if (visionOs) "visionOS" else "the anonymous clients") + " alongside",
+            )
+            hedge = resolverScope.async(TrackLog.about(videoId)) {
+                if (visionOs) {
+                    askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded = false, client = VISIONOS)
+                } else {
+                    askAndProbe(videoId, maxKbps, skip, requireM4a, uploaded = false, anonymousOnly = true)
+                }
+            }
+            val pending = mutableListOf(primary, hedge)
+            val failed = mutableListOf<Pair<Deferred<Probed?>, Probed>>()
+            while (pending.isNotEmpty()) {
+                val (done, result) = select {
+                    pending.forEach { d -> d.onAwait { d to it } }
+                }
+                pending.remove(done)
+                if (result?.verdict == Probe.OK) {
+                    val which = if (done === primary) "first ask" else "hedge"
+                    TrackLog.d(TAG, "$videoId: the $which won with ${result.found.profileId}")
+                    return result
+                }
+                if (result != null) failed += done to result
+            }
+            // Neither link plays. The first ask's failure leads, as it would
+            // have without the hedge: an IPv4 trial retries its client.
+            val lead = failed.firstOrNull { it.first === primary } ?: failed.firstOrNull() ?: return null
+            val others = failed.filter { it !== lead }.mapTo(HashSet()) { it.second.found.profileId }
+            return Probed(lead.second.found, lead.second.verdict, others)
+        } finally {
+            // Whichever is still running lost, or nobody is waiting any more.
+            primary.cancel()
+            hedge?.cancel()
+        }
+    }
+
+    /** One ask for [videoId] as the user's own upload; a hit is remembered in [UploadedTracks]. */
+    private suspend fun askAsUpload(videoId: String, maxKbps: Int, requireM4a: Boolean): Stream? {
+        TrackLog.d(TAG, "first stream for $videoId was refused; asking as an upload")
+        val found = try {
+            InnerTubeXResolver.extract(videoId, maxKbps, emptySet(), requireM4a, uploaded = true, premium = premiumAudio())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            TrackLog.w(TAG, "asking for $videoId as an upload failed: ${e.javaClass.simpleName}: ${e.message}")
+            return null
+        }
+        if (found == null) {
+            TrackLog.w(TAG, "no stream for $videoId when asked as an upload")
+            return null
+        }
+        val verdict = timed("$videoId InnerTubeX ${found.profileId} upload probe") { probe(found.url) }
+        if (verdict != Probe.OK) {
+            TrackLog.w(TAG, "InnerTubeX ${found.profileId} as an upload for $videoId: $verdict")
+            return null
+        }
+        TrackLog.d(TAG, "resolved $videoId as an upload via InnerTubeX ${found.profileId} @ ${found.kbps}kbps")
+        UploadedTracks.mark(videoId)
+        return Stream(found.url, found.kbps, found.mimeType, found.loudnessDb)
+    }
+
+    /**
+     * [innerTubeXStream], asked as an upload from the start when the track is
+     * known to be one. An unknown one is escalated by [innerTubeXStream]
+     * itself when its first stream is refused while signed in — asking again
+     * here would put up to [INNERTUBEX_ATTEMPTS] more extractions in front of
+     * every signed-in failure before the extraction fallback gets a turn.
+     */
+    private suspend fun innerTubeXStreamAllowingUploads(
+        videoId: String,
+        maxKbps: Int = maxKbps(),
+        requireM4a: Boolean = false,
+    ): Stream? {
+        val known = UploadedTracks.contains(videoId)
+        if (known) {
+            innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = true, playRefusedUpload = true)
+                ?.let { return it }
+            TrackLog.w(TAG, "$videoId is marked as an upload but did not resolve as one; trying an ordinary ask")
+            return innerTubeXStream(videoId, maxKbps, requireM4a, uploaded = false, escalateToUpload = false)
+        }
+        return innerTubeXStream(videoId, maxKbps, requireM4a)
     }
 
     /** The headers a media fetch for [url] must carry to match whoever minted it. */
@@ -516,6 +772,14 @@ object StreamResolver {
         InnerTubeXResolver.headersFor(url) ?: PlayerClient.forStreamUrl(url).mediaHeaders()
 
     private const val INNERTUBEX_ATTEMPTS = 3
+
+    /**
+     * How long the first ask has before a second starts beside it. A healthy
+     * resolve, a player request and its probe, takes about half a second; one
+     * still without a playable link at a second and a half is stuck on
+     * something, a slow client or a slow connection.
+     */
+    private const val HEDGE_DELAY_MS = 1_500L
 
     /** Logs how long [block] took, whatever it returns — a timing probe, not a control flow change. */
     private suspend inline fun <T> timed(label: String, block: suspend () -> T): T {
@@ -634,7 +898,7 @@ object StreamResolver {
             // has no ceiling of its own. Within the setting's ceiling it is the
             // answer; above it (best Opus over Standard's 128kbps) extraction
             // below can pick the lower rung, and this is kept as the fallback.
-            val found = innerTubeXStream(videoId, maxKbps, requireM4a)
+            val found = innerTubeXStreamAllowingUploads(videoId, maxKbps, requireM4a)
                 ?.takeIf { if (requireM4a) it.downloadExtension == "m4a" else it.downloadExtension == "webm" }
             if (found != null) {
                 offered = true
@@ -722,6 +986,14 @@ object StreamResolver {
      */
     suspend fun signatureTimestamp(videoId: String): Int? {
         cachedSignatureTimestamp?.let { return it }
+        // NewPipe fetches the player script through the downloader [init]
+        // installs. Every other caller has already been through [resolve] or
+        // [downloadStream] by the time it gets here, which hid that this one
+        // never touched it. With Direct Source Stream a track plays from an
+        // addon and YouTube is never resolved at all, so the parse failed
+        // with no downloader, the tracker never got a timestamp, and no play
+        // reached the account's history.
+        init
         return runCatching {
             jsPlayerManager { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId) }
         }
@@ -771,18 +1043,29 @@ object StreamResolver {
     private fun probe(url: String): Probe {
         val length = url.toHttpUrlOrNull()?.queryParameter("clen")?.toLongOrNull()
         val start = if (length != null && length > AUTH_BOUNDARY_BYTES + PROBE_READ_BYTES) AUTH_BOUNDARY_BYTES else 0L
-        val end = minOf(start + PlayerClient.rangeBytesFor(url), length ?: Long.MAX_VALUE) - 1
+        // A host with no range cap of its own reports Long.MAX_VALUE, which
+        // must not be added to [start]: that overflowed into a negative end
+        // and a 416 read as a refusal. Its real fetch asks for the rest of
+        // the file, so the probe does too.
+        val window = PlayerClient.rangeBytesFor(url)
+        val range = when {
+            window != Long.MAX_VALUE -> "bytes=$start-${minOf(start + window, length ?: Long.MAX_VALUE) - 1}"
+            length != null -> "bytes=$start-${length - 1}"
+            else -> "bytes=$start-"
+        }
         val builder = okhttp3.Request.Builder().url(url)
-            .header("Range", "bytes=$start-$end")
-        mediaHeadersFor(url).forEach { (name, value) -> builder.header(name, value) }
+            .header("Range", range)
+        val sentHeaders = mediaHeadersFor(url)
+        sentHeaders.forEach { (name, value) -> builder.header(name, value) }
         return try {
             prober.newCall(builder.build()).execute().use { response ->
-                when {
+                val contentType = response.header("Content-Type")
+                val verdict = when {
                     response.code in REFUSAL_CODES -> Probe.REFUSED
                     response.code !in 200..299 && response.code != 416 -> Probe.UNREACHABLE
                     // A refusal dressed as a success: an error page, or the
                     // consent/captcha interstitial, rather than audio.
-                    response.header("Content-Type")?.startsWith("audio/") != true -> Probe.REFUSED
+                    contentType?.startsWith("audio/") != true -> Probe.REFUSED
                     // Headers can arrive long before a body that never does —
                     // exactly the shaping this whole path exists to sidestep.
                     // Insisting on the bytes is the point: a trickle that
@@ -790,6 +1073,15 @@ object StreamResolver {
                     response.body?.source()?.request(PROBE_READ_BYTES) != true -> Probe.UNREACHABLE
                     else -> Probe.OK
                 }
+                if (verdict != Probe.OK) {
+                    TrackLog.w(
+                        TAG,
+                        "probe $verdict: HTTP ${response.code} type=$contentType " +
+                            "range=$range ${describeMediaUrl(url)} " +
+                            "sent=${sentHeaders.keys.sorted()}",
+                    )
+                }
+                verdict
             }
         } catch (e: Exception) {
             TrackLog.w(TAG, "probe failed: ${e.message}")
@@ -798,6 +1090,15 @@ object StreamResolver {
     }
 
     private val REFUSAL_CODES = setOf(403, 404, 410)
+
+    /** A stream URL reduced to what describes it and nothing that could be replayed. */
+    private fun describeMediaUrl(url: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: return "url=unparseable"
+        return "host=${parsed.host} path=${parsed.encodedPath} " +
+            "c=${parsed.queryParameter("c")} itag=${parsed.queryParameter("itag")} " +
+            "mime=${parsed.queryParameter("mime")} clen=${parsed.queryParameter("clen")} " +
+            "pot=${parsed.queryParameter("pot") != null}"
+    }
 
     /**
      * The probe's own client: the app's, but on a short leash.
@@ -928,6 +1229,43 @@ object StreamResolver {
     }
 
     /**
+     * Whether [url] is a window onto a live broadcast. googlevideo marks those
+     * with `live=1` and `source=yt_live_broadcast`; a finished video has neither.
+     */
+    fun isLiveUrl(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.queryParameter("live") == "1" ||
+            parsed.queryParameter("source") == "yt_live_broadcast"
+    }
+
+    /**
+     * The HLS playlist of a live broadcast, or null when [videoId] is not live
+     * or has none. Media3 plays it through `HlsMediaSource` — the `.m3u8` ending
+     * is what [com.music.bitchord.playback.StreamContainer.manifestMimeOf] reads.
+     */
+    private suspend fun liveHlsStream(videoId: String): Stream? = try {
+        extractionGate.withLock {
+            withContext(Dispatchers.IO) {
+                val extractor = ServiceList.YouTube.getStreamExtractor(
+                    "https://www.youtube.com/watch?v=$videoId",
+                )
+                extractor.fetchPage()
+                val live = extractor.streamType == StreamType.LIVE_STREAM ||
+                    extractor.streamType == StreamType.AUDIO_LIVE_STREAM
+                extractor.hlsUrl.takeIf { live && it.isNotBlank() }?.let {
+                    TrackLog.d(TAG, "live stream $videoId served from its HLS playlist")
+                    Stream(url = it, kbps = 0, mimeType = "application/x-mpegURL")
+                }
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        TrackLog.w(TAG, "live HLS lookup failed for $videoId: ${e.message}")
+        null
+    }
+
+    /**
      * Why [e] means "never", or null if it only means "not just now".
      *
      * The distinction is the difference between one failed track and a request
@@ -1026,6 +1364,71 @@ object StreamResolver {
             )
         }
     }
+
+    /** What a picture NewPipe found carries for a profile, where InnerTubeX's carry a catalog id. */
+    const val NEWPIPE_VIDEO_PROFILE = "NEWPIPE"
+
+    /**
+     * [videoId]'s picture from NewPipe: a video-only stream at most [maxHeight]
+     * tall, for when every client InnerTubeX may use for video has been turned
+     * away.
+     *
+     * With SABR off, InnerTubeX can take a picture from only three clients
+     * (TVHTML5_SIMPLY, WEB_REMIX and WEB_CREATOR), and YouTube can refuse all
+     * three for one listener while serving the same video to anyone else. NewPipe
+     * asks with clients of its own, so it is a second opinion rather than the
+     * same refusal again.
+     *
+     * Behind [extractionGate] like the audio fallback, since both drive NewPipe's
+     * player JavaScript; each of its requests is bounded by
+     * [EXTRACTOR_TIMEOUT_SECONDS], so a picture can't hold up a track's audio for long.
+     *
+     * H.264 is preferred at a given height and AV1 avoided where anything else
+     * exists: a phone without an AV1 decoder in hardware would decode it in
+     * software, or not at all.
+     *
+     * @return null when NewPipe has no video-only stream either.
+     */
+    suspend fun newPipeVideo(videoId: String, maxHeight: Int): InnerTubeXResolver.VideoStream? =
+        extractionGate.withLock {
+            withContext(Dispatchers.IO) {
+                val extractor = ServiceList.YouTube.getStreamExtractor(
+                    "https://www.youtube.com/watch?v=$videoId",
+                )
+                extractor.fetchPage()
+                val all = extractor.videoOnlyStreams.filter {
+                    !it.content.isNullOrBlank() &&
+                        it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                        it.height > 0
+                }
+                val decodable = all.filterNot { it.isAv1 }.ifEmpty { all }
+                val fitting = decodable.filter { it.height <= maxHeight }
+                    .ifEmpty { decodable.minByOrNull { it.height }?.let(::listOf).orEmpty() }
+                val pick = fitting.maxWithOrNull(
+                    compareBy<NewPipeVideoStream>({ it.height }, { it.isH264 }, { it.bitrate }),
+                ) ?: return@withContext null
+                val url = pick.content
+                TrackLog.d(
+                    TAG,
+                    "NewPipe picture for $videoId: ${pick.width}x${pick.height} ${pick.codec} " +
+                        "(${all.size} video-only streams)",
+                    about = videoId,
+                )
+                InnerTubeXResolver.VideoStream(
+                    videoId = videoId,
+                    url = url,
+                    width = pick.width,
+                    height = pick.height,
+                    mimeType = pick.format?.mimeType.orEmpty(),
+                    headers = PlayerClient.forStreamUrl(url).mediaHeaders(),
+                    heights = all.map { it.height }.distinct().sortedDescending(),
+                    profileId = NEWPIPE_VIDEO_PROFILE,
+                )
+            }
+        }
+
+    private val NewPipeVideoStream.isH264: Boolean get() = codec?.startsWith("avc1") == true
+    private val NewPipeVideoStream.isAv1: Boolean get() = codec?.startsWith("av01") == true
 
     /**
      * The container, which is all NewPipe's mime type reports.

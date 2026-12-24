@@ -65,6 +65,7 @@ import com.music.bitchord.data.model.CARD_ART_PX
 import com.music.bitchord.data.model.HEADER_ART_PX
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.MoodGenre
+import com.music.bitchord.data.model.MoodGenreSection
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.ShelfType
 import com.music.bitchord.data.model.Song
@@ -116,6 +117,8 @@ fun ExploreScreen(
     onItemLongPress: ((ShelfItem) -> Unit)? = null,
     onShowAll: ((HomeShelf) -> Unit)? = null,
     showTitle: Boolean = true,
+    moodGenreSections: List<MoodGenreSection> = emptyList(),
+    onMoodGenreClick: ((MoodGenre) -> Unit)? = null,
 ) {
     PullToRefresh(
         refreshing = refreshing,
@@ -292,6 +295,67 @@ fun ExploreScreen(
                                         onShowAll = showAllAction,
                                         showRankBadge = false,
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    // Upstream BitChord v1.11.1 Moods & Genres categories, preserved below YZ Explore shelves
+                    if (moodGenreSections.isNotEmpty() && onMoodGenreClick != null) {
+                        moodGenreSections.forEachIndexed { sIdx, section ->
+                            if (section.items.isEmpty()) return@forEachIndexed
+                            item(key = "upstream_mood_section_${section.title}_$sIdx") {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 20.dp),
+                                ) {
+                                    Text(
+                                        text = section.title,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        modifier = Modifier.padding(horizontal = PAGE_GUTTER, vertical = 6.dp),
+                                    )
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = PAGE_GUTTER, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        items(section.items, key = { "${it.browseId}_${it.params}_${it.title}" }) { category ->
+                                            val stripe = category.stripeColor?.let { Color(it.toInt()) }
+                                                ?: MaterialTheme.colorScheme.primary
+                                            Surface(
+                                                onClick = { onMoodGenreClick(category) },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    stripe.copy(alpha = 0.45f),
+                                                ),
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(width = 4.dp, height = 18.dp)
+                                                            .clip(CircleShape)
+                                                            .background(stripe),
+                                                    )
+                                                    Spacer(Modifier.width(10.dp))
+                                                    Text(
+                                                        text = category.title,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

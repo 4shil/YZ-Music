@@ -26,6 +26,8 @@ internal actual fun uptimeMillis(): Long = (System.nanoTime() - startNanos) / 1_
 // Skia blurs at every size; there is no platform floor to check.
 internal actual val renderEffectBlurSupported: Boolean = true
 
+internal actual val supportsLyricStripMarquee: Boolean = false
+
 // A desktop display's idle timeout is the user's own business.
 @Composable
 internal actual fun KeepScreenOn(enabled: Boolean) = Unit
@@ -34,7 +36,7 @@ internal actual fun KeepScreenOn(enabled: Boolean) = Unit
 internal actual fun appLanguageTag(): String = Locale.getDefault().toLanguageTag()
 
 @Composable
-internal actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
+actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
     val current = rememberUpdatedState(onBack)
     val entry = remember { PlayerBack.Entry { current.value() } }
     DisposableEffect(enabled) {

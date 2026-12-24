@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.components
 
 import com.music.bitchord.R
+import com.music.bitchord.data.scrobbling.ResonanceManager
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +37,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -100,16 +106,170 @@ fun ListenBrainzTokenAlert(
     }
 }
 
+/**
+ * Resonance credentials: the server address, username and per-account API key.
+ *
+ * All three are typed in by the listener — there is no default server and no
+ * bundled key, so a fresh install has three empty fields and scrobbles
+ * nowhere until each one is filled in. [error] carries back what the
+ * verification attempt said, because a mistyped server, username or key is
+ * indistinguishable from a working triple until the server is asked.
+ */
+@OptIn(ExperimentalHazeMaterialsApi::class)
+@Composable
+fun ResonanceLoginAlert(
+    hazeState: HazeState,
+    serverInput: String,
+    onServerInputChange: (String) -> Unit,
+    usernameInput: String,
+    onUsernameInputChange: (String) -> Unit,
+    apiKeyInput: String,
+    onApiKeyInputChange: (String) -> Unit,
+    error: String?,
+    loading: Boolean,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val canSave = !loading && serverInput.isNotBlank() && usernameInput.isNotBlank() && apiKeyInput.isNotBlank()
+    AlertScaffold(hazeState = hazeState, onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 19.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = stringResource(R.string.resonance_login),
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, fontWeight = FontWeight.W600),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = error ?: stringResource(R.string.resonance_login_description),
+                modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+            PillTextField(
+                value = serverInput,
+                onValueChange = onServerInputChange,
+                placeholder = stringResource(R.string.resonance_server_hint),
+                enabled = !loading,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            )
+            Spacer(Modifier.height(8.dp))
+            PillTextField(
+                value = usernameInput,
+                onValueChange = onUsernameInputChange,
+                placeholder = stringResource(R.string.username),
+                enabled = !loading,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            )
+            Spacer(Modifier.height(8.dp))
+            PillTextField(
+                value = apiKeyInput,
+                onValueChange = onApiKeyInputChange,
+                placeholder = stringResource(R.string.resonance_api_key),
+                enabled = !loading,
+                isPassword = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (canSave) onSave() }),
+            )
+        }
+        AlertRule()
+        AlertAction(
+            label = if (loading) stringResource(R.string.checking) else stringResource(R.string.save),
+            emphasised = true,
+            onClick = onSave,
+            enabled = canSave,
+        )
+        AlertRule()
+        AlertAction(
+            label = stringResource(R.string.cancel),
+            emphasised = false,
+            onClick = onDismiss,
+            enabled = !loading,
+        )
+    }
+}
+
+/**
+ * Self-contained Resonance sign-in: keeps the credential fields, the
+ * verification round trip and its loading/error state in one small composable
+ * so callers only branch on whether it is open.
+ */
+@Composable
+fun ResonanceLoginDialog(hazeState: HazeState, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var serverInput by remember { mutableStateOf(AppSettings.resonanceServer.value) }
+    var usernameInput by remember { mutableStateOf(AppSettings.resonanceUsername.value) }
+    var apiKeyInput by remember { mutableStateOf(AppSettings.resonanceApiKey.value) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    ResonanceLoginAlert(
+        hazeState = hazeState,
+        serverInput = serverInput,
+        onServerInputChange = { serverInput = it },
+        usernameInput = usernameInput,
+        onUsernameInputChange = { usernameInput = it },
+        apiKeyInput = apiKeyInput,
+        onApiKeyInputChange = { apiKeyInput = it },
+        error = error,
+        loading = loading,
+        onSave = {
+            loading = true
+            error = null
+            scope.launch {
+                try {
+                    val server = serverInput.trim()
+                    val username = usernameInput.trim()
+                    val apiKey = apiKeyInput.trim()
+                    // Plain http is allowed only to the local network (see
+                    // cleartextPermitted). Say so for any other server, rather
+                    // than reporting the credentials as rejected.
+                    if (server.startsWith("http://", ignoreCase = true) &&
+                        !com.music.bitchord.data.sources.cleartextPermitted(server)
+                    ) {
+                        error = context.getString(R.string.resonance_https_required)
+                        return@launch
+                    }
+                    val ok = ResonanceManager.checkCredentials(server, username, apiKey)
+                    if (ok) {
+                        AppSettings.setResonanceServer(server)
+                        AppSettings.setResonanceUsername(username)
+                        AppSettings.setResonanceApiKey(apiKey)
+                        AppSettings.setResonanceEnabled(true)
+                        onClose()
+                    } else {
+                        error = context.getString(R.string.resonance_invalid)
+                    }
+                } catch (e: Exception) {
+                    error = e.message ?: context.getString(R.string.login_failed)
+                } finally {
+                    loading = false
+                }
+            }
+        },
+        onDismiss = { if (!loading) onClose() },
+    )
+}
+
+/**
+ * Last.fm sign-in through Last.fm's own page.
+ *
+ * [onSignIn] opens that page in the browser; while [waiting], the caller is
+ * asking Last.fm whether it has been approved, and this says so. The button
+ * stays live in that state so a page closed by accident can be opened again.
+ * No username or password passes through the app.
+ */
 @OptIn(ExperimentalHazeMaterialsApi::class)
 @Composable
 fun LastfmLoginAlert(
     hazeState: HazeState,
-    usernameInput: String,
-    onUsernameInputChange: (String) -> Unit,
-    passwordInput: String,
-    onPasswordInputChange: (String) -> Unit,
+    waiting: Boolean,
     error: String?,
-    loading: Boolean,
     onSignIn: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -127,45 +287,26 @@ fun LastfmLoginAlert(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = error ?: stringResource(R.string.lastfm_login_description),
-                modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
+                text = error ?: stringResource(
+                    if (waiting) R.string.lastfm_waiting_for_approval else R.string.lastfm_login_description,
+                ),
+                modifier = Modifier.padding(top = 4.dp),
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
                 color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center,
             )
-            PillTextField(
-                value = usernameInput,
-                onValueChange = onUsernameInputChange,
-                placeholder = stringResource(R.string.username),
-                enabled = !loading,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            )
-            Spacer(Modifier.height(8.dp))
-            PillTextField(
-                value = passwordInput,
-                onValueChange = onPasswordInputChange,
-                placeholder = stringResource(R.string.password),
-                enabled = !loading,
-                isPassword = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(
-                    onDone = { if (usernameInput.isNotBlank() && passwordInput.isNotBlank()) onSignIn() },
-                ),
-            )
         }
         AlertRule()
         AlertAction(
-            label = if (loading) stringResource(R.string.signing_in) else stringResource(R.string.sign_in),
+            label = stringResource(if (waiting) R.string.lastfm_open_again else R.string.lastfm_continue_in_browser),
             emphasised = true,
             onClick = onSignIn,
-            enabled = !loading && usernameInput.isNotBlank() && passwordInput.isNotBlank(),
         )
         AlertRule()
         AlertAction(
             label = stringResource(R.string.cancel),
             emphasised = false,
             onClick = onDismiss,
-            enabled = !loading,
         )
     }
 }
@@ -696,6 +837,78 @@ fun ConfirmationAlert(
 }
 
 /**
+ * [ConfirmationAlert] with nothing to confirm: a title, an explanation and
+ * one OK. For telling the listener why something didn't happen, in the same
+ * frosted shell as the rest, rather than in a system dialog that looks like
+ * it belongs to another app.
+ */
+@OptIn(ExperimentalHazeMaterialsApi::class)
+@Composable
+fun InfoAlert(
+    hazeState: HazeState,
+    title: String,
+    description: String,
+    onDismiss: () -> Unit,
+    /**
+     * Opens the alert in a window of its own, above every other window.
+     *
+     * Needed whenever what prompted it can be on screen in another window: the
+     * full player and the track menu are both bottom-sheet dialogs, and an
+     * alert drawn in the activity's window opens *behind* them — found only
+     * once the player was closed, long after the tap it was answering.
+     */
+    inOwnWindow: Boolean = false,
+) {
+    if (inOwnWindow) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+            // The scaffold draws its own flat scrim; the platform's would double it.
+            SideEffect { window?.setDimAmount(0f) }
+            InfoAlertFrame(hazeState, title, description, onDismiss, frosted = false)
+        }
+    } else {
+        InfoAlertFrame(hazeState, title, description, onDismiss, frosted = true)
+    }
+}
+
+@Composable
+private fun InfoAlertFrame(
+    hazeState: HazeState,
+    title: String,
+    description: String,
+    onDismiss: () -> Unit,
+    frosted: Boolean,
+) {
+    AlertScaffold(hazeState = hazeState, onDismiss = onDismiss, frosted = frosted) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 19.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp, fontWeight = FontWeight.W600),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = description,
+                modifier = Modifier.padding(top = 4.dp),
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+            )
+        }
+        AlertRule()
+        AlertAction(label = stringResource(android.R.string.ok), emphasised = true, onClick = onDismiss)
+    }
+}
+
+/**
  * Single-select list, ticked like [LyricsSourcesDialog] rather than with radio
  * buttons — same reasoning: a column of Material radios would be the one
  * Material thing left on an otherwise Apple-shaped alert.
@@ -810,6 +1023,12 @@ private fun ChoiceRow(
 internal fun AlertScaffold(
     hazeState: HazeState,
     onDismiss: () -> Unit,
+    /**
+     * False for an alert in a window of its own, where [hazeState] has nothing
+     * to blur — Haze reads only its own window. The card is then the plain
+     * surface the reduced-blur setting uses; see [InfoAlert]'s `inOwnWindow`.
+     */
+    frosted: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
@@ -831,7 +1050,7 @@ internal fun AlertScaffold(
                 .width(ALERT_WIDTH)
                 .clip(shape)
                 .then(
-                    if (reduceDynamicBlur) {
+                    if (reduceDynamicBlur || !frosted) {
                         Modifier.background(MaterialTheme.colorScheme.surface)
                     } else {
                         Modifier.optimizedHazeEffect(

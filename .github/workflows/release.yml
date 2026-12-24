@@ -1,238 +1,32 @@
-name: Release
+name: Release Signed Android APKs
+
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to stamp into the packages, without the leading v"
+      tag:
+        description: "Release tag (e.g. v2.0.0-rc.1 or v2.0.0)"
         required: true
+      prerelease:
+        description: "Mark GitHub release as prerelease"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: android-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  linux:
-    name: Linux · AppImage, deb, rpm
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Work out the version
-        id: version
-        run: |
-          version="${{ inputs.version }}"
-          [ -n "$version" ] || version="${GITHUB_REF_NAME#v}"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
-          echo "Building $version"
-
-      - name: Write local.properties
-        run: |
-          echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-          echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-
-      - name: Packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y rpm fakeroot binutils file
-          curl -sSL -o appimagetool.AppImage \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool.AppImage
-
-      - run: chmod +x gradlew
-
-      - name: Tests
-        run: ./gradlew :shared:jvmTest :desktopUi:jvmTest :desktopApp:test -Pbitchord.version=${{ steps.version.outputs.value }}
-
-      - name: Build deb, rpm and the app image
-        run: |
-          ./gradlew :desktopApp:packageDeb :desktopApp:packageRpm :desktopApp:createDistributable \
-            -Pbitchord.version=${{ steps.version.outputs.value }}
-
-      - name: The analyser and models are in the jar
-        run: |
-          jar=$(ls desktopApp/build/compose/binaries/main/app/YZ-Music/lib/app/desktopApp*.jar)
-          jar tf "$jar" | grep -q 'native/libbitchord_analysis.so'
-          jar tf "$jar" | grep -q 'models/.*\.onnx'
-
-      - name: Build the AppImage
-        run: |
-          desktopApp/packaging/appimage.sh \
-            desktopApp/build/compose/binaries/main/app/YZ-Music \
-            dist/YZ-Music-${{ steps.version.outputs.value }}-linux-x86_64.AppImage \
-            "$PWD/appimagetool.AppImage"
-
-      - name: Collect
-        run: |
-          v=${{ steps.version.outputs.value }}
-          mkdir -p dist
-          cp desktopApp/build/compose/binaries/main/deb/*.deb "dist/YZ-Music-$v-linux-amd64.deb"
-          cp desktopApp/build/compose/binaries/main/rpm/*.rpm "dist/YZ-Music-$v-linux-x86_64.rpm"
-          ls -lh dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-artifacts
-          path: dist/*
-
-  windows:
-    name: Windows · installer, msi, portable
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: WiX Toolset 3
-        shell: pwsh
-        run: |
-          $url = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
-          Invoke-WebRequest -Uri $url -OutFile wix.zip
-          Expand-Archive wix.zip -DestinationPath "$env:RUNNER_TEMP\wix"
-          "$env:RUNNER_TEMP\wix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: CMake version
-        run: cmake --version
-
-      - name: Work out the version
-        id: version
-        shell: bash
-        run: |
-          version="${{ inputs.version }}"
-          [ -n "$version" ] || version="${GITHUB_REF_NAME#v}"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
-          echo "Building $version"
-
-      - name: Write local.properties
-        shell: bash
-        run: |
-          echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-          echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-
-      - name: Tests
-        run: .\gradlew.bat :shared:jvmTest :desktopUi:jvmTest :desktopApp:test "-Pbitchord.version=${{ steps.version.outputs.value }}"
-
-      - name: Build msi, exe and the app image
-        run: |
-          .\gradlew.bat :desktopApp:packageMsi :desktopApp:packageExe :desktopApp:createDistributable "-Pbitchord.version=${{ steps.version.outputs.value }}"
-
-      - name: The analyser and models are in the jar
-        shell: bash
-        run: |
-          jar=$(ls desktopApp/build/compose/binaries/main/app/YZ-Music/app/desktopApp*.jar)
-          jar tf "$jar" | grep -q 'native/bitchord_analysis.dll'
-          jar tf "$jar" | grep -q 'models/.*\.onnx'
-          # WinRT, so only MSVC can build it and only this job ever does.
-          jar tf "$jar" | grep -q 'native/bitchord_smtc.dll'
-
-      - name: Collect
-        shell: pwsh
-        run: |
-          $v = "${{ steps.version.outputs.value }}"
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item desktopApp/build/compose/binaries/main/msi/*.msi "dist/YZ-Music-$v-windows-x64.msi"
-          Copy-Item desktopApp/build/compose/binaries/main/exe/*.exe "dist/YZ-Music-$v-windows-x64-setup.exe"
-          7z a -tzip -mx=5 "dist/YZ-Music-$v-windows-x64-portable.zip" `
-            "desktopApp/build/compose/binaries/main/app/YZ-Music/*" | Out-Null
-          Get-ChildItem dist | Format-Table Name, Length
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-artifacts
-          path: dist/*
-
-  macos:
-    name: macOS · dmg, pkg, zip (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            arch: arm64
-          - os: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Work out the version
-        id: version
-        run: |
-          version="${{ inputs.version }}"
-          [ -n "$version" ] || version="${GITHUB_REF_NAME#v}"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
-          echo "Building $version"
-
-      - name: Write local.properties
-        run: |
-          echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-          echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-
-      - run: chmod +x gradlew
-
-      - name: Tests
-        run: ./gradlew :shared:jvmTest :desktopUi:jvmTest :desktopApp:test -Pbitchord.version=${{ steps.version.outputs.value }}
-
-      - name: Build DMG, PKG and the app bundle
-        run: |
-          ./gradlew :desktopApp:packageDmg :desktopApp:packagePkg :desktopApp:createDistributable \
-            -Pbitchord.version=${{ steps.version.outputs.value }}
-
-      - name: The analyser and models are in the jar
-        run: |
-          jar=$(ls desktopApp/build/compose/binaries/main/app/YZ-Music.app/Contents/app/desktopApp*.jar)
-          jar tf "$jar" | grep -q 'models/.*\.onnx'
-
-      - name: Collect
-        run: |
-          v="${{ steps.version.outputs.value }}"
-          arch="${{ matrix.arch }}"
-          mkdir -p dist
-          for f in desktopApp/build/compose/binaries/main/dmg/*.dmg; do
-            [ -f "$f" ] && cp "$f" "dist/YZ-Music-$v-macos-$arch.dmg"
-          done
-          for f in desktopApp/build/compose/binaries/main/pkg/*.pkg; do
-            [ -f "$f" ] && cp "$f" "dist/YZ-Music-$v-macos-$arch.pkg"
-          done
-          ditto -c -k --keepParent desktopApp/build/compose/binaries/main/app/YZ-Music.app "dist/YZ-Music-$v-macos-$arch.zip"
-          ls -lh dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}-artifacts
-          path: dist/*
-
-  android:
-    name: Android · APKs
+  validate:
+    name: Stage A · Validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -241,65 +35,165 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
-      - name: Setup Secrets (Keystore & local.properties)
-        run: |
-          echo "MODULE_INDEX_URL=${{ secrets.MODULE_INDEX_URL }}" > local.properties
-          echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" >> local.properties
-          echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
 
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\r\n ' | base64 -d > yzmusic-release.jks
-          KEY_PASS="${{ secrets.KEY_PASSWORD }}"
-          if [ -z "$KEY_PASS" ]; then KEY_PASS="${{ secrets.KEYSTORE_PASSWORD }}"; fi
+      - name: Run Unit Tests
+        run: ./gradlew :shared:jvmTest :sharedUi:jvmTest :app:testProdDebugUnitTest -Pbitchord.bundleWear=false
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-test-reports
+          path: |
+            shared/build/reports/tests/jvmTest/
+            sharedUi/build/reports/tests/jvmTest/
+            app/build/reports/tests/testProdDebugUnitTest/
+          if-no-files-found: ignore
+
+  build-sign-verify:
+    name: Stage B-D · Build, Sign & Verify APKs
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Determine Release Metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            IS_PRE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then IS_PRE="true"; else IS_PRE="false"; fi
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Preparing release tag=$TAG version=$VERSION prerelease=$IS_PRE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Configure Signing & Optional Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          ADDON_AUTH_SERVER: ${{ secrets.ADDON_AUTH_SERVER }}
+          LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Missing required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > yzmusic-release.jks
+          KEY_PASS="$KEY_PASSWORD"
+          if [ -z "$KEY_PASS" ]; then KEY_PASS="$KEYSTORE_PASSWORD"; fi
           {
             echo "storeFile=yzmusic-release.jks"
-            echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
-            echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
             echo "keyPassword=$KEY_PASS"
           } > keystore.properties
+          {
+            if [ -n "$LASTFM_API_KEY" ]; then echo "LASTFM_API_KEY=$LASTFM_API_KEY"; fi
+            if [ -n "$LASTFM_SECRET" ]; then echo "LASTFM_SECRET=$LASTFM_SECRET"; fi
+            if [ -n "$ADDON_AUTH_SERVER" ]; then echo "ADDON_AUTH_SERVER=$ADDON_AUTH_SERVER"; fi
+            if [ -n "$LISTEN_TOGETHER_SERVER" ]; then echo "LISTEN_TOGETHER_SERVER=$LISTEN_TOGETHER_SERVER"; fi
+          } > local.properties
 
-      - run: chmod +x gradlew
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
 
-      - name: Build Signed Prod Release APK
-        run: ./gradlew assembleProdRelease
+      - name: Build Signed Prod Release APKs (with Wear OS bundled)
+        run: ./gradlew :app:assembleProdRelease
 
-      - name: Collect
+      - name: Collect, Rename, Verify Signatures & Generate SHA256SUMS
         run: |
-          mkdir -p dist
-          v="${{ github.ref_name }}"
-          v="${v#v}"
-          for f in app/build/outputs/apk/prod/release/*.apk; do
-            base=$(basename "$f")
-            cp "$f" "dist/YZMusic-v$v-${base#app-prod-}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          OUT="dist"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          echo "Using apksigner: $APKSIGNER"
+          echo "Using aapt2: $AAPT2"
+
+          cp "app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release.apk" "$OUT/YZMusic-${VERSION}-arm64-v8a.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-armeabi-v7a-release.apk" "$OUT/YZMusic-${VERSION}-armeabi-v7a.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-x86_64-release.apk" "$OUT/YZMusic-${VERSION}-x86_64.apk"
+          cp "app/build/outputs/apk/prod/release/app-prod-universal-release.apk" "$OUT/YZMusic-${VERSION}-universal.apk"
+
+          if [ -f "wearos/build/outputs/apk/prod/release/BitChordWear-prod-release.apk" ]; then
+            cp "wearos/build/outputs/apk/prod/release/BitChordWear-prod-release.apk" "$OUT/YZMusicWear-${VERSION}.apk"
+          fi
+
+          for apk in "$OUT"/YZMusic-*.apk; do
+            echo "=== Verifying $apk ==="
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+            BADGING=$("$AAPT2" dump badging "$apk" | head -n 1)
+            echo "$BADGING"
+            echo "$BADGING" | grep -q "name='com.music.yzmusic'" || {
+              echo "::error::Unexpected package ID in $apk: $BADGING"
+              exit 1
+            }
           done
-          ls -lh dist
 
-      - uses: actions/upload-artifact@v4
+          (cd "$OUT" && sha256sum *.apk > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Clean Up Signing Material
+        if: always()
+        run: rm -f yzmusic-release.jks keystore.properties local.properties
+
+      - name: Upload Signed Release Artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: android-artifacts
+          name: yzmusic-signed-release-${{ steps.meta.outputs.version }}
           path: dist/*
+          if-no-files-found: error
 
-  release:
-    name: Publish
-    needs: [android, linux, windows, macos]
+  publish:
+    name: Stage E · Publish GitHub Release
+    needs: build-sign-verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Verified Signed Artifacts
+        uses: actions/download-artifact@v4
         with:
-          pattern: "*-artifacts"
-          merge-multiple: true
+          name: yzmusic-signed-release-${{ needs.build-sign-verify.outputs.version }}
           path: dist
 
-      - run: ls -lh dist
+      - name: Verify Checksums Before Publishing
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
 
-      - name: Publish the release
-        if: github.ref_type == 'tag'
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: YZ Music ${{ github.ref_name }}
-          draft: false
-          prerelease: false
+          tag_name: ${{ needs.build-sign-verify.outputs.tag }}
+          name: YZ Music ${{ needs.build-sign-verify.outputs.tag }}
+          prerelease: ${{ needs.build-sign-verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: dist/*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

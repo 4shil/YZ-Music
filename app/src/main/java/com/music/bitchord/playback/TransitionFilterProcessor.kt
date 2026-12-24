@@ -68,6 +68,13 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     @Volatile
     var leadUs: Long = 0L
 
+    /**
+     * This sink's side of the Automix loop mix. Carried here, on the processor
+     * that already trades roles with its player at every handoff, so the
+     * controller reaches the right sink by the same route as the filters.
+     */
+    val loop = com.music.bitchord.playback.loopmix.LoopMixPort()
+
     // ---- Echo out ------------------------------------------------------------
     //
     // A feedback delay after the filters, for Advanced Automix's echo out: the
@@ -115,6 +122,9 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
 
     /** Parks both filters. Glided, not snapped. */
     fun open() = setCutoffs(OPEN_HZ, OFF_HZ)
+
+    /** Whether the feedback delay is currently adding wet signal. */
+    val isEchoing: Boolean get() = echoEngaged
 
     val isFiltering: Boolean
         get() = targetLowPassHz < OPEN_HZ || targetHighPassHz > OFF_HZ ||

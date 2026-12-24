@@ -21,11 +21,11 @@ object JamInvite {
         val text = value?.trim() ?: return null
         val code = when {
             text.startsWith("$ORIGIN/invite/", ignoreCase = true) ->
-                text.removePrefix("$ORIGIN/invite/")
+                text.substring("$ORIGIN/invite/".length)
             text.startsWith("$ALT_ORIGIN/invite/", ignoreCase = true) ->
-                text.removePrefix("$ALT_ORIGIN/invite/")
+                text.substring("$ALT_ORIGIN/invite/".length)
             text.startsWith("$LEGACY_ORIGIN/invite/", ignoreCase = true) ->
-                text.removePrefix("$LEGACY_ORIGIN/invite/")
+                text.substring("$LEGACY_ORIGIN/invite/".length)
             else -> return null
         }.substringBefore('?').substringBefore('#')
 

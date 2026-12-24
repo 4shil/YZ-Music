@@ -1,9 +1,7 @@
 package com.music.bitchord.ui.components
 
-import android.os.SystemClock
 import com.music.bitchord.R
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,31 +24,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -58,7 +48,6 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -67,18 +56,25 @@ import com.music.bitchord.data.model.ROW_ART_PX
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.sharedui.resources.Res as SharedRes
-import com.music.bitchord.sharedui.resources.ic_player_next
 import com.music.bitchord.ui.components.thumbnailBorder
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
+import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.ui.player.PlayerDock
+import com.music.bitchord.ui.player.PlayerSkipGlyph
+import com.music.bitchord.ui.player.PlayerSkipMotion
+import com.music.bitchord.ui.player.rememberPlayerSkipMotion
+import com.music.bitchord.ui.player.PlayerPlayPauseGlyph
+import com.music.bitchord.ui.player.rememberPlayerPlayPauseMotion
+import com.music.bitchord.ui.player.AndroidMusicVideo
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.animation.core.animateDpAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import org.jetbrains.compose.resources.painterResource
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -219,181 +215,102 @@ internal fun Modifier.miniPlayerGestures(
     pull: MiniPlayerPull?,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
-    onExpand: () -> Unit = {},
-    offsetX: Animatable<Float, *>? = null,
-    maxDragPx: Float = 0f,
     /** Listening in a party whose host holds the controls. Swipes say so instead of skipping. */
     locked: Boolean = false,
     onBlocked: () -> Unit = {},
 ): Modifier {
+    // Playback state updates can recompose the bar while a finger is down.
+    // Keep the gesture coroutine alive through those updates while still
+    // dispatching to the latest controller callbacks when the drag finishes.
     val currentPull by rememberUpdatedState(pull)
     val currentOnNext by rememberUpdatedState(onNext)
     val currentOnPrevious by rememberUpdatedState(onPrevious)
-    val currentOnExpand by rememberUpdatedState(onExpand)
     val currentLocked by rememberUpdatedState(locked)
     val currentOnBlocked by rememberUpdatedState(onBlocked)
     val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val touchSlop = LocalViewConfiguration.current.touchSlop
-    val minDisplacement = remember(density) { with(density) { 48.dp.toPx() } }
-    val minVelocity = remember(density) { with(density) { 500.dp.toPx() } }
-    val effectiveMaxDragPx = if (maxDragPx > 0f) maxDragPx else remember(density) { with(density) { 120.dp.toPx() } }
-    var lastActionTime by remember { mutableLongStateOf(0L) }
-    val classifier = remember(touchSlop, minDisplacement, minVelocity) {
-        MiniPlayerGestureClassifier(
-            touchSlopPx = touchSlop,
-            minDisplacementPx = minDisplacement,
-            minVelocityPx = minVelocity,
-        )
-    }
-
     // Read at draw only, in the layer below: a pull moves the bar without
     // recomposing it.
     val lift = remember { mutableFloatStateOf(0f) }
     val settle = remember { arrayOfNulls<Job>(1) }
-
     return pointerInput(Unit) {
+        val trackThreshold = TRACK_SWIPE_THRESHOLD.toPx()
         val liftEase = PULL_LIFT_EASE.toPx()
         val maxVelocity = viewConfiguration.maximumFlingVelocity
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
-            val velocityTracker = VelocityTracker()
-            velocityTracker.addPosition(down.uptimeMillis, down.position)
-            var totalX = 0f
-            var totalY = 0f
-            classifier.reset()
-            var verticalStarted = false
+            val pointer = down.id
+            // Up to the slop: which way this is heading, or nothing at all.
+            var start: PointerInputChange? = null
+            var vertical = false
+            while (start == null) {
+                val change = awaitPointerEvent().changes.firstOrNull { it.id == pointer }
+                    ?: return@awaitEachGesture
+                // Lifted inside the slop is a tap, and the tap is the clickable's.
+                if (!change.pressed || change.isConsumed) return@awaitEachGesture
+                val moved = change.position - down.position
+                if (moved.getDistance() < viewConfiguration.touchSlop) continue
+                vertical = moved.y < 0f && abs(moved.x) < -moved.y * PULL_BIAS
+                // Downwards has nothing to do on the bar, and nor has a pull
+                // with no player to pull: left as they always were, a drag that
+                // ends inside the bar still counts as its tap.
+                if (!vertical && abs(moved.x) < abs(moved.y)) return@awaitEachGesture
+                if (vertical && currentPull == null) return@awaitEachGesture
+                change.consume()
+                start = change
+            }
+            val slopped = start ?: return@awaitEachGesture
 
-            while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (!change.pressed) {
-                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-                    break
-                }
-                velocityTracker.addPosition(change.uptimeMillis, change.position)
-                val delta = change.positionChange()
-                totalX += delta.x
-                totalY += delta.y
-
-                val lock = classifier.onMove(totalX, totalY)
-                if (lock == DirectionLock.HORIZONTAL) {
+            if (!vertical) {
+                var dragged = slopped.position.x - down.position.x
+                // Read before consuming: a consumed change reports no movement.
+                val finished = drag(pointer) { change ->
+                    dragged += change.positionChange().x
                     change.consume()
-                    if (offsetX != null) {
-                        scope.launch {
-                            offsetX.snapTo((totalX * 0.65f).coerceIn(-effectiveMaxDragPx, effectiveMaxDragPx))
-                        }
-                    }
-                } else if (lock == DirectionLock.VERTICAL) {
-                    val target = currentPull
-                    if (target != null) {
-                        change.consume()
-                        settle[0]?.cancel()
-                        if (!verticalStarted) {
-                            verticalStarted = true
-                            target.drag(totalY)
-                        } else {
-                            target.drag(delta.y)
-                        }
-                        lift.floatValue = pullLift(-totalY, liftEase)
-                    } else if (totalY < 0f) {
-                        change.consume()
-                    }
                 }
+                if (!finished) return@awaitEachGesture
+                val crossed = dragged <= -trackThreshold || dragged >= trackThreshold
+                when {
+                    currentLocked -> if (crossed) currentOnBlocked()
+                    dragged <= -trackThreshold -> currentOnNext()
+                    dragged >= trackThreshold -> currentOnPrevious()
+                }
+                return@awaitEachGesture
             }
 
-            val velocity = velocityTracker.calculateVelocity()
-            val action = classifier.onRelease(totalX, totalY, velocity.x, velocity.y)
-            val now = SystemClock.uptimeMillis()
-            val canAct = (now - lastActionTime) >= 300L
-
-            when (action) {
-                MiniPlayerAction.NEXT -> {
-                    if (canAct) {
-                        lastActionTime = now
-                        if (currentLocked) currentOnBlocked() else currentOnNext()
-                    }
-                    if (offsetX != null) {
-                        scope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioLowBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        }
-                    }
-                }
-                MiniPlayerAction.PREVIOUS -> {
-                    if (canAct) {
-                        lastActionTime = now
-                        if (currentLocked) currentOnBlocked() else currentOnPrevious()
-                    }
-                    if (offsetX != null) {
-                        scope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioLowBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        }
-                    }
-                }
-                MiniPlayerAction.EXPAND -> {
-                    if (canAct) {
-                        lastActionTime = now
-                        currentOnExpand()
-                    }
-                    val target = currentPull
-                    if (target != null && verticalStarted) {
-                        target.release(velocity.y.coerceIn(-maxVelocity, maxVelocity))
-                    }
-                    if (offsetX != null && offsetX.value != 0f) {
-                        scope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioLowBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        }
-                    }
-                }
-                MiniPlayerAction.NONE -> {
-                    val target = currentPull
-                    if (target != null && verticalStarted) {
-                        target.release(velocity.y.coerceIn(-maxVelocity, maxVelocity))
-                    }
-                    if (offsetX != null && offsetX.value != 0f) {
-                        scope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioLowBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        }
-                    }
-                }
+            val target = currentPull ?: return@awaitEachGesture
+            settle[0]?.cancel()
+            val tracker = VelocityTracker()
+            tracker.addPointerInputChange(down)
+            tracker.addPointerInputChange(slopped)
+            // The player gets all of it from the touch down, slop included, so
+            // it starts out level with the finger. The bar starts from here,
+            // from nothing: lifted by the slop as well, it jumped a few pixels
+            // in one frame before it began to follow.
+            target.drag(slopped.position.y - down.position.y)
+            var pulled = 0f
+            val finished = drag(pointer) { change ->
+                val delta = change.positionChange().y
+                change.consume()
+                tracker.addPointerInputChange(change)
+                pulled -= delta
+                target.drag(delta)
+                lift.floatValue = pullLift(pulled, liftEase)
             }
-
-            if (verticalStarted) {
-                val from = lift.floatValue
-                settle[0] = scope.launch {
-                    animate(
-                        initialValue = from,
-                        targetValue = 0f,
-                        animationSpec = spring(
-                            dampingRatio = 0.65f,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                    ) { value, _ -> lift.floatValue = value }
-                }
+            target.release(
+                if (finished) tracker.calculateVelocity().y.coerceIn(-maxVelocity, maxVelocity) else 0f,
+            )
+            // Let go, the bar springs home: under the player on its way up, or
+            // in full view if the pull fell short and the player went back.
+            val from = lift.floatValue
+            settle[0] = scope.launch {
+                animate(
+                    initialValue = from,
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = 0.65f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                ) { value, _ -> lift.floatValue = value }
             }
         }
     }.graphicsLayer { translationY = -lift.floatValue }
@@ -427,6 +344,9 @@ internal fun Modifier.playerDockArt(dock: PlayerDock?, corner: Dp): Modifier {
         .graphicsLayer { alpha = if (dock.coversMiniArt) 0f else 1f }
 }
 
+/** The mini player's cover for a music video: 16:9 at the cover's 40dp height. */
+private val VIDEO_ART_WIDTH = 71.dp
+
 /** Frosted mini player that rides just above the floating tab bar. */
 @OptIn(ExperimentalHazeMaterialsApi::class)
 @Composable
@@ -446,26 +366,20 @@ fun MiniPlayer(
     dock: PlayerDock? = null,
     /** Dragging the bar up into the player. */
     pull: MiniPlayerPull? = null,
+    /** False while the expanded player covers this bar. */
+    animationsActive: Boolean = true,
     modifier: Modifier = Modifier,
+    autoMixArtwork: (@Composable (String?, Modifier) -> Unit)? = null,
 ) {
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val haptics = rememberHaptics()
-    val density = LocalDensity.current
-    val maxDragPx = remember(density) { with(density) { 120.dp.toPx() } }
-    val offsetX = remember { Animatable(0f) }
-
-    LaunchedEffect(song.videoId) {
-        if (offsetX.value != 0f) {
-            offsetX.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioLowBouncy,
-                    stiffness = Spring.StiffnessMedium,
-                ),
-            )
-        }
-    }
-
+    val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val nextMotion = rememberPlayerSkipMotion(active = animationsActive, reduceMotion = reduceAnimation)
+    val playPauseMotion = rememberPlayerPlayPauseMotion(
+        isPlaying = isPlaying,
+        active = animationsActive && !isLoading,
+        reduceMotion = reduceAnimation,
+    )
     // percent rather than a dp figure, so the corner stays exactly half the
     // height if the row's contents ever change it — which is what keeps a pill
     // a pill instead of a rounded rectangle. Same idiom as [FloatingBottomBar]
@@ -485,9 +399,6 @@ fun MiniPlayer(
                     haptics.play(Haptic.SkipPrevious)
                     onPrevious()
                 },
-                onExpand = onExpand,
-                offsetX = offsetX,
-                maxDragPx = maxDragPx,
                 locked = controlsLocked,
                 onBlocked = onBlockedControl,
             )
@@ -503,18 +414,6 @@ fun MiniPlayer(
                 },
             )
             .border(0.5.dp, Color.White.copy(alpha = 0.10f), shape)
-            .semantics {
-                customActions = listOf(
-                    CustomAccessibilityAction("Next track") {
-                        onNext()
-                        true
-                    },
-                    CustomAccessibilityAction("Previous track") {
-                        onPrevious()
-                        true
-                    },
-                )
-            }
             // Deliberately silent: the whole bar is the target, so it catches
             // stray taps meant for the page behind it, and the sheet rising is
             // its own confirmation. The glyphs on it still buzz.
@@ -523,39 +422,56 @@ fun MiniPlayer(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer {
-                    translationX = offsetX.value
-                    alpha = (1f - (abs(offsetX.value) / maxDragPx) * 0.25f).coerceIn(0.75f, 1f)
-                }
                 .padding(
                     horizontal = ROW_PADDING_HORIZONTAL,
                     vertical = ROW_PADDING_VERTICAL,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AsyncImage(
-                model = rememberRemoteArtworkUrl(song)?.artworkAt(ROW_ART_PX),
-                contentDescription = null,
+            // A music video plays here at its own 16:9, as the web player's
+            // mini player does, rather than cropped into the square cover.
+            val showsPicture = song.isVideo && MusicOnlyPlayback.showsPicture(song.videoId)
+            val artWidth by animateDpAsState(
+                targetValue = if (showsPicture && !VideoThumbnails.square) VIDEO_ART_WIDTH else 40.dp,
+                label = "miniArtWidth",
+            )
+            Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(width = artWidth, height = 40.dp)
                     .playerDockArt(dock, ART_CORNER)
                     .clip(RoundedCornerShape(ART_CORNER))
                     .thumbnailBorder(RoundedCornerShape(ART_CORNER))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
-            )
+            ) {
+                MiniPlayerArtwork(song, autoMixArtwork)
+                // A music video keeps playing in the cover's place, cropped to
+                // it, as the web player's mini player does — the full player,
+                // when it is up, takes the picture over.
+                if (showsPicture) {
+                    AndroidMusicVideo(
+                        videoId = song.videoId,
+                        fit = false,
+                        onRenderedChanged = {},
+                        modifier = Modifier.fillMaxSize(),
+                        priority = 0,
+                    )
+                }
+            }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
+                // The badge in the artist line's colour and a long line faded
+                // out at its end, as on the glass bar's mini player.
                 ExplicitSongTitle(
                     song = song,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground,
+                    badgeColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fadeOverflow = true,
                 )
-                Text(
+                FadingLine(
                     text = song.artist,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (isLoading) {
@@ -570,12 +486,17 @@ fun MiniPlayer(
                 IconButton(
                     onClick = {
                         haptics.play(if (isPlaying) Haptic.Pause else Haptic.Resume)
+                        playPauseMotion.onTap()
                         onPlayPause()
                     },
                     modifier = Modifier.size(GLYPH_SLOT),
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    PlayerPlayPauseGlyph(
+                        motion = playPauseMotion,
+                        play = Icons.Rounded.PlayArrow,
+                        pause = Icons.Rounded.Pause,
+                        playPainter = rememberVectorPainter(Icons.Rounded.PlayArrow),
+                        pausePainter = rememberVectorPainter(Icons.Rounded.Pause),
                         contentDescription = stringResource(if (isPlaying) R.string.pause else R.string.play),
                         tint = MaterialTheme.colorScheme.onBackground,
                         modifier = Modifier.size(GLYPH_SIZE),
@@ -588,17 +509,30 @@ fun MiniPlayer(
             IconButton(
                 onClick = {
                     haptics.play(Haptic.SkipNext)
+                    nextMotion.onTap()
                     onNext()
                 },
                 enabled = !controlsLocked,
                 modifier = Modifier.size(GLYPH_SLOT),
             ) {
                 MiniPlayerNextGlyph(
+                    motion = nextMotion,
                     tint = MaterialTheme.colorScheme.onBackground
                         .copy(alpha = if (controlsLocked) 0.3f else 1f),
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun MiniPlayerArtwork(song: Song, autoMixArtwork: (@Composable (String?, Modifier) -> Unit)?) {
+    val model = rememberRemoteArtworkUrl(song)?.artworkAt(ROW_ART_PX)
+    val modifier = Modifier.fillMaxSize()
+    if (autoMixArtwork != null) {
+        autoMixArtwork(model, modifier)
+    } else {
+        AsyncImage(model = model, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier)
     }
 }
 
@@ -611,9 +545,9 @@ fun MiniPlayer(
  * read as one glyph at two sizes. Shared with the glass bar's docked player.
  */
 @Composable
-internal fun MiniPlayerNextGlyph(tint: Color) {
-    Icon(
-        painter = painterResource(SharedRes.drawable.ic_player_next),
+internal fun MiniPlayerNextGlyph(tint: Color, motion: PlayerSkipMotion) {
+    PlayerSkipGlyph(
+        motion = motion,
         contentDescription = stringResource(R.string.widget_next),
         tint = tint,
         modifier = Modifier

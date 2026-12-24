@@ -22,6 +22,8 @@ internal actual fun uptimeMillis(): Long = SystemClock.uptimeMillis()
 internal actual val renderEffectBlurSupported: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
+internal actual val supportsLyricStripMarquee: Boolean = true
+
 @Composable
 internal actual fun KeepScreenOn(enabled: Boolean) {
     val view = LocalView.current
@@ -57,7 +59,7 @@ internal actual fun appLanguageTag(): String {
  * reaches first while both are enabled.
  */
 @Composable
-internal actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
+actual fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit) {
     BackHandler(enabled = enabled, onBack = onBack)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val view = LocalView.current

@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,49 +60,17 @@ fun TvExploreScreen(
     onNavigateToNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    LaunchedEffect(Unit) { viewModel.onExploreShown() }
     val selected by viewModel.selectedMoodGenre.collectAsState()
     val mood = selected
     if (mood == null) {
         val explore by viewModel.explore.collectAsState()
-        val scope = rememberCoroutineScope()
-        var menuSong by remember { mutableStateOf<Song?>(null) }
-
-        when (val state = explore) {
-            is UiState.Loading -> TvShelvesLoading(modifier)
-            is UiState.Error -> TvErrorState(
-                message = state.message,
-                onRetry = { viewModel.loadExplore() },
-                modifier = modifier,
-            )
-            is UiState.Success -> {
-                TvShelfFeed(
-                    shelves = state.data,
-                    onPlaySong = { song ->
-                        scope.launch { mediaController?.playSongs(listOf(song), 0) }
-                        onNavigateToNowPlaying()
-                    },
-                    onSongMenu = { menuSong = it },
-                    onNavigateToDetail = { browseId, title, subtitle, thumbnailUrl, type ->
-                        if (browseId.startsWith("FEmusic_")) {
-                            viewModel.openMoodGenre(MoodGenre(title, browseId, null))
-                        } else {
-                            onNavigateToDetail(browseId, title, subtitle, thumbnailUrl, type)
-                        }
-                    },
-                    modifier = modifier,
-                )
-            }
-        }
-
-        menuSong?.let { song ->
-            TvSongMenu(
-                song = song,
-                viewModel = viewModel,
-                mediaController = mediaController,
-                onNavigateToDetail = onNavigateToDetail,
-                onDismiss = { menuSong = null },
-            )
-        }
+        TvMoodGrid(
+            state = explore,
+            onCategory = viewModel::openMoodGenre,
+            onRetry = { viewModel.loadExplore() },
+            modifier = modifier,
+        )
     } else {
         BackHandler { viewModel.closeMoodGenre() }
         TvMoodPage(
@@ -188,13 +157,7 @@ private fun TvMoodPage(
                 onNavigateToNowPlaying()
             },
             onSongMenu = { menuSong = it },
-            onNavigateToDetail = { browseId, title, subtitle, thumbnailUrl, type ->
-                if (browseId.startsWith("FEmusic_")) {
-                    viewModel.openMoodGenre(MoodGenre(title, browseId, null))
-                } else {
-                    onNavigateToDetail(browseId, title, subtitle, thumbnailUrl, type)
-                }
-            },
+            onNavigateToDetail = onNavigateToDetail,
             header = {
                 Text(
                     text = mood.title,

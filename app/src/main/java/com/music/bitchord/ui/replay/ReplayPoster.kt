@@ -406,11 +406,11 @@ private fun drawHeader(
     val brand = type.heading(46f, 0xE6FFFFFF.toInt()).apply {
         textAlign = Paint.Align.RIGHT
     }
-    canvas.drawText("YZ Music", POSTER_W - MARGIN, 132f, brand)
+    canvas.drawText("BitChord", POSTER_W - MARGIN, 132f, brand)
     // The mark, to the left of the word, exactly as the story header and the
     // card carry it. Without it the one artefact of this app that ends up in
     // somebody else's chat was the only place the logo didn't appear.
-    val wordWidth = brand.measureText("YZ Music")
+    val wordWidth = brand.measureText("BitChord")
     drawLogo(canvas, context, POSTER_W - MARGIN - wordWidth - LOGO_GAP, 132f)
 
     val credit = listOfNotNull(
@@ -728,9 +728,19 @@ internal fun ellipsised(text: String, paint: Paint, width: Float): String {
  * share button.
  */
 internal class Fonts(context: Context) {
-    private val heavy = font(context, R.font.sf_pro_display_heavy) ?: Typeface.DEFAULT_BOLD
-    private val semibold = font(context, R.font.sf_pro_display_semibold) ?: Typeface.DEFAULT_BOLD
-    private val regular = font(context, R.font.sf_pro_display_regular) ?: Typeface.DEFAULT
+    private val isPersian = context.resources.configuration.locales.get(0)?.language == "fa"
+    private val heavy = font(
+        context,
+        if (isPersian) R.font.vazirmatn_extrabold else R.font.sf_pro_display_heavy,
+    ) ?: Typeface.DEFAULT_BOLD
+    private val semibold = font(
+        context,
+        if (isPersian) R.font.vazirmatn_semibold else R.font.sf_pro_display_semibold,
+    ) ?: Typeface.DEFAULT_BOLD
+    private val regular = font(
+        context,
+        if (isPersian) R.font.vazirmatn_regular else R.font.sf_pro_display_regular,
+    ) ?: Typeface.DEFAULT
 
     fun heading(size: Float, color: Int) = paint(heavy, size, color)
 
@@ -738,10 +748,10 @@ internal class Fonts(context: Context) {
         paint(if (bold) semibold else regular, size, color)
 
     fun label(size: Float, color: Int, tracking: Float = 0.10f) =
-        paint(semibold, size, color).apply { letterSpacing = tracking }
+        paint(semibold, size, color).apply { letterSpacing = if (isPersian) 0f else tracking }
 
     private fun paint(face: Typeface, size: Float, color: Int) =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             typeface = face
             textSize = size
             this.color = color
@@ -767,9 +777,9 @@ private const val POSTER_H = 1920
 
 private const val MARGIN = 72f
 
-/** The mark's drawn size. 180×180 in the vector, so this keeps its proportions. */
-private const val LOGO_W = 52f
-private const val LOGO_H = 52f
+/** The mark's drawn size. 730×484 in the vector, so this keeps its proportions. */
+private const val LOGO_W = 66f
+private const val LOGO_H = 44f
 private const val LOGO_GAP = 20f
 
 /** The width type and artwork are laid out in. */

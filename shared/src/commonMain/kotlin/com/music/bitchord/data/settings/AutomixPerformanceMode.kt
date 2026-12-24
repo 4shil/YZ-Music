@@ -7,8 +7,6 @@ enum class AutomixPerformanceMode(val inferenceThreads: Int) {
     PERFORMANCE(4),
     ;
 
-    val threads: Int get() = inferenceThreads
-
     /** Whether analysis should yield to playback rather than compete with it. */
     val yieldsToPlayback: Boolean get() = this == EFFICIENT
 }

@@ -96,7 +96,16 @@
             android:name="com.samsung.android.support.ongoing_activity"
             android:value="true" />
 
-        <!-- TV-only hooks into shared code, in place before any component starts. -->
+        <!-- The tap on a "new songs in this playlist" notification. See PlaylistSync. -->
+        <receiver
+            android:name="com.music.bitchord.download.PlaylistSyncApproval"
+            android:exported="false" />
+
+        <!--
+          TV-only hooks into shared code, in place before any component starts.
+          WorkManager comes up on first use instead of at every launch, since the
+          one thing using it is a setting that is off by default.
+        -->
         <provider
             android:name="androidx.startup.InitializationProvider"
             android:authorities="${applicationId}.androidx-startup"
@@ -105,6 +114,10 @@
             <meta-data
                 android:name="com.music.bitchord.data.TvStartup"
                 android:value="androidx.startup" />
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
         </provider>
         <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
@@ -234,26 +247,9 @@
                 <data android:host="youtu.be" />
             </intent-filter>
 
-            <!-- Public Listen Together invites for YZ Music (Vercel) and legacy. autoVerify makes a tap open
-                 YZ Music directly once the domain publishes its assetlinks. -->
-            <intent-filter android:autoVerify="true">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="https"
-                    android:host="yz-music.vercel.app"
-                    android:pathPattern="/invite/......" />
-            </intent-filter>
-            <intent-filter android:autoVerify="true">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="https"
-                    android:host="yz-music.vercel.com"
-                    android:pathPattern="/invite/......" />
-            </intent-filter>
+            <!-- Public Listen Together invites. autoVerify makes a tap open
+                 BitChord directly once the domain publishes its assetlinks
+                 association for the production signing certificate. -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -264,15 +260,7 @@
                     android:pathPattern="/invite/......" />
             </intent-filter>
 
-            <!-- Custom schemes for Listen Together invites on custom server deployments. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="yzmusic"
-                    android:host="party" />
-            </intent-filter>
+            <!-- Custom scheme for Listen Together invites on custom server deployments. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -338,6 +326,15 @@
             android:name=".download.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- TV compiles the phone's download sources, DownloadRecoveryWorker
+             included: WorkManager promotes it before it starts the download
+             service, and Android 14+ requires the type on the library's
+             service as well (lint's SpecifyForegroundServiceType). -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
 
         <!--
           Home-screen widgets. Two providers so the picker lists a 2×2 and a 4×2,

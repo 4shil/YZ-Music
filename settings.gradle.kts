@@ -1,6 +1,8 @@
 pluginManagement {
     repositories {
         google()
+        // Maven Central rate-limits CI runners (HTTP 429), so CI asks Google's mirror of it first.
+        if (System.getenv("CI") != null) maven("https://maven-central.storage-download.googleapis.com/maven2/")
         mavenCentral()
         gradlePluginPortal()
     }
@@ -9,6 +11,8 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // See pluginManagement above.
+        if (System.getenv("CI") != null) maven("https://maven-central.storage-download.googleapis.com/maven2/")
         mavenCentral()
         // NewPipeExtractor is published via JitPack.
         maven("https://jitpack.io")
@@ -18,8 +22,6 @@ dependencyResolutionManagement {
 rootProject.name = "BitChord"
 include(":shared")
 include(":sharedUi")
-include(":desktopUi")
-include(":desktopApp")
 
 // The Android module only when there is an SDK to build it against. A machine
 // set up for the desktop alone has none, and including it there fails at

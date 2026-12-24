@@ -57,35 +57,62 @@ const val MIN_DJ_CONFIDENCE = 0.2
 const val MIN_BPM = 40.0
 const val MAX_BPM = 220.0
 
-/** How far a tempo pairing may drift from unity and still be considered transparent to stretch. */
-const val MAX_STRETCH_DEVIATION = 0.04
+/**
+ * The blend's stretch window: the incoming song may be slowed down by at most
+ * 10% and sped up by at most 25% to meet the outgoing tempo. Asymmetric
+ * because the two directions fail differently: a stretch that speeds up drops
+ * slivers of audio and stays clean far past 10%, while one that slows down has
+ * to repeat them, which is where the metallic smear comes from. Past either
+ * end the pair is not beatmatched (the filter mix). The web player uses the
+ * same window.
+ */
+const val MIN_INCOMING_RATE = 0.9
+const val MAX_INCOMING_RATE = 1.25
 
 /**
- * Advanced Automix's window: how far either track may be *sped up* to meet
- * the other. Only ever up — a time-stretch that speeds up drops slivers of
- * audio, which stays clean well past 4%, while one that slows down has to
- * repeat them, which is where the metallic smear comes from. So the slower
- * track is always the one moved: the incoming one when it is slower, the
- * outgoing one (over its last beats, before the blend) when it is.
+ * The rate the incoming song plays at to meet [outgoingBpm] (its tempo folded
+ * into the outgoing octave first): above 1 speeds it up.
  */
-const val MAX_SPEED_UP = 0.10
+fun incomingRateBetween(outgoingBpm: Double, incomingBpm: Double): Double {
+    if (outgoingBpm <= 0 || incomingBpm <= 0) return Double.NaN
+    return outgoingBpm / alignTempoOctave(outgoingBpm, incomingBpm)
+}
 
-/**
- * The speed-up that meets [outgoingBpm] and [incomingBpm] (octave-aligned),
- * as a factor above 1 — whichever track it applies to.
- */
-fun speedUpBetween(outgoingBpm: Double, incomingBpm: Double): Double {
-    if (outgoingBpm <= 0 || incomingBpm <= 0) return Double.POSITIVE_INFINITY
-    val ratio = outgoingBpm / alignTempoOctave(outgoingBpm, incomingBpm)
-    return max(ratio, 1 / ratio)
+/** Whether a blend can beatmatch this pair inside [MIN_INCOMING_RATE]..[MAX_INCOMING_RATE]. */
+fun stretchReachable(outgoingBpm: Double, incomingBpm: Double): Boolean {
+    val rate = incomingRateBetween(outgoingBpm, incomingBpm)
+    return rate.isFinite() && rate >= MIN_INCOMING_RATE - 1e-9 && rate <= MAX_INCOMING_RATE + 1e-9
 }
 
 /**
- * A vocal-activity mask value at or above this counts as singing. A fallback
- * analyzer that emits a flat 0.5 mask never trips vocal logic; only a real
- * mask can.
+ * A vocal-activity mask value at or above this counts as singing.
+ *
+ * Measured on the open-unmix mask (Hymn for the Weekend, 2026-10-23): a clear
+ * chorus reads 0.57–0.71, a soft verse over the music 0.2–0.4, an instrumental
+ * break 0.02–0.15. The old 0.6 called a soft verse instrumental. The DSP
+ * fallback mask is rescaled onto this scale when it is stored (see
+ * [heuristicVocalOnModelScale]), and unmeasured instants are stored just under
+ * it, so neither trips vocal logic on its own.
  */
-const val VOCAL_ACTIVE_THRESHOLD = 0.6
+const val VOCAL_ACTIVE_THRESHOLD = 0.25
+
+/**
+ * The DSP heuristic's vocal value, moved onto the model's scale: its own
+ * decision boundary (0.6, where it was tuned) lands on [VOCAL_ACTIVE_THRESHOLD],
+ * linearly on either side, so it decides exactly what it used to.
+ */
+fun heuristicVocalOnModelScale(value: Double): Double {
+    if (!value.isFinite()) return value
+    val v = value.coerceIn(0.0, 1.0)
+    return if (v < HEURISTIC_VOCAL_THRESHOLD) {
+        v / HEURISTIC_VOCAL_THRESHOLD * VOCAL_ACTIVE_THRESHOLD
+    } else {
+        VOCAL_ACTIVE_THRESHOLD + (v - HEURISTIC_VOCAL_THRESHOLD) / (1 - HEURISTIC_VOCAL_THRESHOLD) * (1 - VOCAL_ACTIVE_THRESHOLD)
+    }
+}
+
+/** Where the DSP heuristic was tuned to call a frame sung. */
+private const val HEURISTIC_VOCAL_THRESHOLD = 0.6
 
 /**
  * How much of the outgoing track's remaining *music* a transition may skip by
@@ -450,7 +477,7 @@ fun resolveMixOutAnchor(
 fun assessTransitionTier(
     analysis: TrackAnalysis,
     nextAnalysis: TrackAnalysis,
-    /** Advanced Automix: tempi within [MAX_SPEED_UP] of each other may beat-match, by speeding one up. */
+    /** Advanced Automix: the same stretch window as classic ([stretchReachable]); kept for callers. */
     advanced: Boolean = false,
 ): TransitionPolicyVerdict {
     val outgoingBpm = analysis.bpm.orZero()
@@ -474,13 +501,7 @@ fun assessTransitionTier(
         )
     }
 
-    val stretchRatio = outgoingBpm / alignTempoOctave(outgoingBpm, incomingBpm)
-    val tempoTooFar = if (advanced) {
-        speedUpBetween(outgoingBpm, incomingBpm) - 1 > MAX_SPEED_UP
-    } else {
-        abs(stretchRatio - 1) > MAX_STRETCH_DEVIATION
-    }
-    if (tempoTooFar) reasons += "tempo-distance"
+    if (!stretchReachable(outgoingBpm, incomingBpm)) reasons += "tempo-distance"
     if (outgoingConfidence < MIN_BEATMATCH_CONFIDENCE || incomingConfidence < MIN_BEATMATCH_CONFIDENCE) {
         reasons += "beat-confidence"
     }
@@ -490,148 +511,4 @@ fun assessTransitionTier(
         reasons = reasons,
         beatConfidence = floorConfidence,
     )
-}
-
-/**
- * Scored transition candidate evaluation for Automix 2.0.
- */
-data class TransitionCandidateScore(
-    val beats: Int,
-    val durationSeconds: Double,
-    val totalScore: Double,
-    val durationScore: Double,
-    val beatScore: Double,
-    val phraseScore: Double,
-    val vocalScore: Double,
-    val energyScore: Double,
-    val harmonicScore: Double,
-    val awkwardPenalty: Double,
-    val transitionStart: Double,
-    val transitionEnd: Double,
-    val incomingCueTime: Double,
-)
-
-/**
- * Evaluates and scores a transition candidate window for musical quality and duration contract compliance.
- *
- * Preferred: 10–15s (+0.35 bonus)
- * Extended: 15–20s (+0.10 if high harmonic/phrase alignment, else -0.15)
- * Long: 20–30s (-0.50 penalty; only chosen if analysis strongly justifies)
- * Over 30s: -999.0 (strictly forbidden)
- */
-fun scoreTransitionCandidate(
-    outgoing: TrackAnalysis,
-    incoming: TrackAnalysis,
-    transitionStart: Double,
-    transitionEnd: Double,
-    incomingCueTime: Double,
-    incomingPlaybackRate: Double,
-    beats: Int = 0,
-    isHarmonicallyCompatible: Boolean = false,
-): TransitionCandidateScore {
-    val duration = transitionEnd - transitionStart
-
-    // 1. Duration Score
-    val durationScore: Double = when {
-        duration <= 0.0 || duration > AutomixDurationPolicy.ABSOLUTE_MAX_SECONDS -> -999.0
-        duration in AutomixDurationPolicy.PREFERRED_MIN_SECONDS..AutomixDurationPolicy.PREFERRED_MAX_SECONDS -> {
-            // Peak bonus at 11-13s
-            val centerDist = kotlin.math.abs(duration - 12.0)
-            0.40 - (centerDist * 0.02)
-        }
-        duration > AutomixDurationPolicy.PREFERRED_MAX_SECONDS && duration <= AutomixDurationPolicy.EXTENDED_MAX_SECONDS -> {
-            if (isHarmonicallyCompatible) 0.10 else -0.15
-        }
-        duration > AutomixDurationPolicy.EXTENDED_MAX_SECONDS && duration <= AutomixDurationPolicy.ABSOLUTE_MAX_SECONDS -> {
-            -0.50
-        }
-        else -> {
-            // Less than preferred minimum (e.g. < 10s)
-            -0.20
-        }
-    }
-
-    // 2. Beat & Phrase Alignment
-    val beatInterval = outgoing.beatInterval.takeIf { it.isFinite() && it > 0 }
-        ?: outgoing.bpm.takeIf { it.isFinite() && it > 0 }?.let { 60.0 / it } ?: 0.5
-    val nearPhrase = outgoing.phraseBoundaries.any { kotlin.math.abs(it - transitionStart) <= beatInterval * 2 }
-    val nearDownbeat = outgoing.downbeats.any { kotlin.math.abs(it - transitionStart) <= beatInterval * 0.5 }
-    val phraseScore = if (nearPhrase) 0.25 else 0.0
-    val beatScore = if (nearDownbeat) 0.15 else 0.0
-
-    // 3. Vocal Activity & Clash
-    val simultaneousVocal = simultaneousVocalFraction(
-        outgoing = outgoing,
-        incoming = incoming,
-        outStart = transitionStart,
-        outEnd = transitionEnd,
-        inStart = incomingCueTime,
-        rate = incomingPlaybackRate,
-    ) ?: 0.0
-    val outgoingVocal = vocalActivityBetween(outgoing, transitionStart, transitionEnd)
-    val incomingVocal = vocalActivityBetween(incoming, incomingCueTime, incomingCueTime + duration * incomingPlaybackRate)
-    var vocalScore = 0.0
-    if (simultaneousVocal > VOCAL_CLASH_TOLERANCE) {
-        vocalScore -= (simultaneousVocal * 1.5).coerceAtMost(0.6)
-    }
-    if (isVocalClash(outgoingVocal, incomingVocal)) {
-        vocalScore -= 0.30
-    }
-    // Reward outgoing instrumental/low vocal with incoming vocal
-    if ((outgoingVocal == null || outgoingVocal < 0.3) && (incomingVocal != null && incomingVocal >= VOCAL_ACTIVE_THRESHOLD)) {
-        vocalScore += 0.20
-    }
-
-    // 4. Energy Compatibility
-    var energyScore = 0.0
-    val outEnergy = averageEnergyIn(outgoing.energyCurve, transitionStart, transitionEnd)
-    val inEnergy = averageEnergyIn(incoming.energyCurve, incomingCueTime, incomingCueTime + duration * incomingPlaybackRate)
-    if (outEnergy != null && inEnergy != null) {
-        val diff = kotlin.math.abs(outEnergy - inEnergy)
-        if (diff < 0.3) energyScore += 0.20
-        else if (diff > 0.8) energyScore -= 0.25
-    }
-
-    // 5. Harmonic Compatibility
-    val harmonicScore = if (isHarmonicallyCompatible) 0.15 else 0.0
-
-    // 6. Awkward Cut Penalty (e.g. cutting through chorus or drop)
-    var awkwardPenalty = 0.0
-    for (section in outgoing.sections) {
-        if (transitionStart > section.start && transitionStart < section.end) {
-            if (section.type == MusicalSectionType.CHORUS || section.type == MusicalSectionType.DROP) {
-                awkwardPenalty += 0.50
-            }
-        }
-    }
-
-    val totalScore = durationScore + beatScore + phraseScore + vocalScore + energyScore + harmonicScore - awkwardPenalty
-
-    return TransitionCandidateScore(
-        beats = beats,
-        durationSeconds = duration,
-        totalScore = totalScore,
-        durationScore = durationScore,
-        beatScore = beatScore,
-        phraseScore = phraseScore,
-        vocalScore = vocalScore,
-        energyScore = energyScore,
-        harmonicScore = harmonicScore,
-        awkwardPenalty = awkwardPenalty,
-        transitionStart = transitionStart,
-        transitionEnd = transitionEnd,
-        incomingCueTime = incomingCueTime,
-    )
-}
-
-private fun averageEnergyIn(curve: List<EnergySample>, from: Double, until: Double): Double? {
-    if (until <= from || curve.isEmpty()) return null
-    var sum = 0.0
-    var count = 0
-    for (point in curve) {
-        if (!point.time.isFinite() || point.time < from || point.time > until) continue
-        sum += point.energy
-        count++
-    }
-    return if (count > 0) sum / count else null
 }
