@@ -87,6 +87,7 @@ import coil3.compose.LocalPlatformContext
 import coil3.SingletonImageLoader
 import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
+import com.music.bitchord.playback.smart.CamelotHarmonics
 import com.music.bitchord.sharedui.resources.*
 import com.music.bitchord.ui.components.optimizedHazeEffect
 import com.music.bitchord.ui.utils.containSheetGestures
@@ -734,33 +735,17 @@ private fun formatDeckDuration(ms: Long): String {
 
 private class Camelot(val code: String, val color: Color)
 
-/** Pitch classes as the analyzer spells them, sharps and flats both. */
-private val PitchClasses = mapOf(
-    "C" to 0, "C♯" to 1, "D♭" to 1, "D" to 2, "D♯" to 3, "E♭" to 3, "E" to 4, "F" to 5,
-    "F♯" to 6, "G♭" to 6, "G" to 7, "G♯" to 8, "A♭" to 8, "A" to 9, "A♯" to 10, "B♭" to 10, "B" to 11,
-)
-
-/** Camelot wheel numbers by pitch class: major keys are the B ring, minor keys the A ring. */
-private val MajorCamelot = intArrayOf(8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1)
-private val MinorCamelot = intArrayOf(5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10)
-
 /** The wheel's hue for each number, 1 through 12. */
 private val CamelotHues = floatArrayOf(165f, 135f, 100f, 55f, 30f, 10f, 345f, 310f, 280f, 245f, 215f, 190f)
 
-/** "F minor" → 4A, tinted the way DJ software colours its key wheel; null for a key it cannot read. */
+/** "F minor" → 4A via [CamelotHarmonics], tinted the way DJ software colours its key wheel; null for a key it cannot read. */
 private fun camelotOf(key: String): Camelot? {
-    val parts = key.trim().replace('#', '♯').replace('b', '♭').split(' ')
-    if (parts.size != 2) return null
-    val pitch = PitchClasses[parts[0].replaceFirstChar { it.uppercase() }] ?: return null
-    val minor = when (parts[1].lowercase(Locale.ROOT)) {
-        "minor" -> true
-        "major" -> false
-        else -> return null
-    }
-    val number = if (minor) MinorCamelot[pitch] else MajorCamelot[pitch]
+    val code = CamelotHarmonics.toCamelot(key) ?: return null
+    val minor = code.endsWith('A')
+    val number = code.dropLast(1).toIntOrNull()?.takeIf { it in 1..12 } ?: return null
     val hue = CamelotHues[number - 1]
     val color = if (minor) Color.hsv(hue, 0.32f, 0.93f) else Color.hsv(hue, 0.62f, 0.9f)
-    return Camelot("$number${if (minor) "A" else "B"}", color)
+    return Camelot(code, color)
 }
 
 /**

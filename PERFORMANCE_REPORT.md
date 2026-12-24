@@ -22,6 +22,26 @@ All builds were compiled with `-Pbitchord.bundleWear=false` (Wear OS APK not bun
 | `app-prod-x86_64-debug.apk` | 105,181,569 | **100.31 MB** |
 | `app-prod-universal-debug.apk` | 143,768,263 | **137.11 MB** |
 
+### `arm64-v8a` Release APK Internal Breakdown (46.04 MiB)
+
+| Category | Compressed | Uncompressed |
+| :--- | ---: | ---: |
+| `lib/arm64-v8a` (native libs) | **19.86 MiB** (`20,820,600` B) | 19.86 MiB |
+| `res` (fonts, icons, drawables) | **12.28 MiB** (`12,877,882` B) | 16.25 MiB |
+| `dex` (R8-optimized bytecode) | **9.96 MiB** (`10,440,945` B) | 23.31 MiB |
+| `resources.arsc` | **3.30 MiB** (`3,464,520` B) | 3.30 MiB |
+| `assets` (ONNX excluded) | **0.23 MiB** (`240,286` B) | 0.54 MiB |
+| `other` + `META-INF` | **0.12 MiB** (`123,344` B) | 0.37 MiB |
+
+Top native libraries in `lib/arm64-v8a`:
+- `libonnxruntime.so` — **12.97 MiB** (Automix & Karaoke inference)
+- `libffmpegJNI.so` — **2.01 MiB** (ALAC / AC-4 / Dolby Atmos / TrueHD / DTS)
+- `libconscrypt_jni.so` — **2.01 MiB** (TLS / Wear OS ADB wireless debugging)
+- `libquickjs.so` — **0.75 MiB** (JS module add-ons)
+- `libbitchord_exclusive.so` — **0.55 MiB**, `libbitchord_analysis.so` — **0.45 MiB**, `libbitchord_loopmix.so` — **0.40 MiB**, `libbitchord_usb.so` — **0.33 MiB**, `libbitchord_dsd.so` — **0.26 MiB**
+
+Top resource files in `res/`: 5 bundled `.otf` typography fonts totaling **7.54 MiB compressed** (10.95 MiB uncompressed), kept to preserve exact UI typography parity.
+
 ## Optimization Status
 
 - **R8 optimization & resource shrinking**: Enabled on `release` (`isMinifyEnabled = true`, `isShrinkResources = true`). Cuts `arm64-v8a` size by **53%** (97.94 MB → 46.04 MB) and compiles Compose + Media3 + coroutines into optimized dex.

@@ -49,7 +49,15 @@ object AutomixModels {
      * below, so new weights need a new app version, not just new assets. On
      * disk they keep the plain names.
      */
-    private const val RELEASE_URL =
+    /**
+     * Pinned to the BitChord v1.11.1 release that ships the verified model
+     * weights below, with fallback to the latest upstream release. Every copy
+     * is strictly checked against its exact byte size and SHA-256 before it is
+     * renamed into place.
+     */
+    private const val PINNED_RELEASE_URL =
+        "https://github.com/kushagrasinghx/BitChord/releases/download/v1.11.1/model_"
+    private const val LATEST_RELEASE_URL =
         "https://github.com/kushagrasinghx/BitChord/releases/latest/download/model_"
 
     val BEAT = Model(
@@ -240,9 +248,23 @@ object AutomixModels {
     }
 
     private fun fetch(model: Model, progress: (Long) -> Unit) {
+        val urls = listOf(PINNED_RELEASE_URL + model.fileName, LATEST_RELEASE_URL + model.fileName)
+        var lastError: Exception? = null
+        for (url in urls) {
+            try {
+                fetchFromUrl(model, url, progress)
+                return
+            } catch (e: IOException) {
+                Log.w(TAG, "Model fetch failed from $url: ${e.message}")
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("Failed to download ${model.fileName}")
+    }
+
+    private fun fetchFromUrl(model: Model, url: String, progress: (Long) -> Unit) {
         val target = fileFor(model) ?: return
         val part = File(target.parentFile, "${model.fileName}.part")
-        val url = RELEASE_URL + model.fileName
         val request = Request.Builder().url(url).build()
         Log.i(TAG, "Fetching $url")
         Http.client.newCall(request).execute().use { response ->

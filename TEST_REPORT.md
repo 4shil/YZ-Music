@@ -2,8 +2,8 @@
 
 ## Summary
 
-- **Unit test suites**: **258 suites / 2,104 tests** executed
-- **Result**: **0 failures, 0 errors, 1 skipped**
+- **Unit test suites**: **259 suites / 2,108 tests** executed
+- **Result**: **0 failures, 0 errors, 1 skipped** (`GeniusTest`, requires `LIVE_TESTS=1` network opt-in)
 - **Android debug build (`:app:assembleProdDebug`)**: **SUCCEEDED** (all 4 ABI variants: `universal`, `arm64-v8a`, `armeabi-v7a`, `x86_64`)
 - **Android release build (`:app:assembleProdRelease`)**: see `PERFORMANCE_REPORT.md` for measured R8-optimized APK sizes (unsigned — production keystore unavailable locally).
 
@@ -11,10 +11,10 @@
 
 | Module / Task | Suites | Tests | Failures | Errors | Skipped |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `:shared:jvmTest` | 41 | 261 | 0 | 0 | 0 |
+| `:shared:jvmTest` | 42 | 265 | 0 | 0 | 0 |
 | `:sharedUi:jvmTest` | 16 | 114 | 0 | 0 | 0 |
 | `:app:testProdDebugUnitTest` | 201 | 1,729 | 0 | 0 | 1 |
-| **Total** | **258** | **2,104** | **0** | **0** | **1** |
+| **Total** | **259** | **2,108** | **0** | **0** | **1** |
 
 ### Migration-Specific Test Fix
 
